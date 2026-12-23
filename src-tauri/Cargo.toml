@@ -1,0 +1,45 @@
+[package]
+name = "newkk"
+version = "1.0.0"
+description = "NewKK desktop client (Vue 3 + Tauri 2)"
+authors = ["NewKK"]
+edition = "2021"
+
+[lib]
+name = "newkk_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "fs", "io-util"] }
+tokio-util = "0.7"
+axum = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls-native-roots", "cookies", "http2", "gzip", "brotli", "deflate"] }
+include_dir = "0.7"
+futures-util = "0.3"
+hex = "0.4"
+getrandom = "0.4"
+regex = "1"
+sha2 = "0.10"
+base64 = "0.22"
+url = "2"
+percent-encoding = "2"
+park-ffi = { path = "../core/park-ffi" }
+park-storage = { path = "../core/park-storage" }
+park-domain = { path = "../core/park-domain" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gio = "0.22"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 4
+strip = true

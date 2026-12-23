@@ -1,0 +1,6 @@
+[workspace]
+members = ["park-domain", "park-storage", "park-net", "park-runtime", "park-media", "park-ffi"]
+resolver = "2"
+
+[workspace.dependencies]
+uniffi = "0.32.2"
