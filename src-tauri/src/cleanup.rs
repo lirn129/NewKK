@@ -29,18 +29,49 @@ pub fn cleanup_work(state: &AppState, source: &str, work: &str) {
             work_id: work.to_owned(),
             chapter_id: chapter,
         };
-        let Ok(file) = state.store.video_file(key) else {
+        let Ok(dir) = state.store.video_staging_dir(key) else {
             continue;
         };
-        if let Some(dir) = Path::new(&file.path).parent() {
-            cleanup_chapter_dir(dir);
+        let is_episode = dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("episode_"));
+        let work_dir = if is_episode {
+            dir.parent().map(Path::to_path_buf).unwrap_or_else(|| dir.clone())
+        } else {
+            dir.clone()
+        };
+        let base = work_dir.parent().and_then(Path::parent).map(Path::to_path_buf);
+        cleanup_chapter_dir(&dir);
+        if let Some(base) = base {
+            let start = if is_episode { dir.as_path() } else { work_dir.as_path() };
+            prune_empty_above(start, &base);
         }
+    }
+}
+
+fn prune_empty_above(start: &Path, stop: &Path) {
+    if !start.starts_with(stop) {
+        return;
+    }
+    let mut current = start.to_path_buf();
+    while current != stop && current.starts_with(stop) {
+        if fs::remove_dir(&current).is_err() {
+            break;
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        current = parent.to_path_buf();
     }
 }
 
 /// Scan all known video tasks (including paused/failed ones) and clean the
 /// leftovers of chapters that already completed. Called once at startup.
 pub fn cleanup_all_videos(state: &AppState) {
+    // Migrate previously completed videos from nested hash folders into the
+    // flat download root before cleaning their former staging directories.
+    let _ = state.store.migrate_flat_videos();
     let Ok(works) = state.store.library_works() else {
         return;
     };
@@ -49,6 +80,45 @@ pub fn cleanup_all_videos(state: &AppState) {
             continue;
         }
         cleanup_work(state, &work.source, &work.work_id);
+    }
+    prune_empty_hash_dirs(&state.download_directory());
+}
+
+fn is_hash_name(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn prune_empty_hash_dirs(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !is_hash_name(&name) {
+            continue;
+        }
+        let source_dir = entry.path();
+        if let Ok(children) = fs::read_dir(&source_dir) {
+            for child in children.flatten() {
+                if child
+                    .file_name()
+                    .to_str()
+                    .is_some_and(is_hash_name)
+                    && child.file_type().map(|kind| kind.is_dir()).unwrap_or(false)
+                {
+                    let _ = fs::remove_dir(child.path());
+                }
+            }
+        }
+        let _ = fs::remove_dir(source_dir);
     }
 }
 

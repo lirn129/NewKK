@@ -285,7 +285,7 @@ struct ChapterJob<'a> {
 impl ChapterJob<'_> {
     fn write<T>(
         &self,
-        op: impl FnOnce(&Path) -> std::result::Result<T, queue::Error>,
+        op: impl FnOnce(&Path, &rusqlite::Transaction<'_>) -> std::result::Result<T, queue::Error>,
     ) -> Result<T> {
         self.request.check().map_err(|_| SourceFailure::Cancelled)?;
         let mut db = self.store.lock().map_err(storage)?;
@@ -296,7 +296,7 @@ impl ChapterJob<'_> {
             self.chapter,
             self.root,
             self.selection,
-            op,
+            |dir, tx| op(dir, tx),
         )
         .map_err(|_| SourceFailure::Storage)
     }
@@ -329,10 +329,10 @@ impl ChapterJob<'_> {
             .service
             .novel_body(self.source, self.work, self.chapter, self.request)?;
         let bytes = serde_json::to_vec(&body).map_err(|_| SourceFailure::Unsupported)?;
-        self.write(|dir| atomic(dir, "text.json", |file| file.write_all(&bytes)))?;
+        self.write(|dir, _| atomic(dir, "text.json", |file| file.write_all(&bytes)))?;
         Ok(bytes.len() as u64)
     }
-    fn video(&self, plan: &queue::DownloadPlan) -> Result<(u64, String)> {
+    fn video(&self, plan: &queue::DownloadPlan) -> Result<(u64, String, bool)> {
         let req = Arc::new(Request {
             cancelled: self.request.cancelled.child_token(),
             ..Request::default()
@@ -349,21 +349,61 @@ impl ChapterJob<'_> {
             plan.quality,
             self.chapter,
         )?;
-        let name = format!(
-            "video_{}p.{}",
-            line.quality,
-            park_media::download::extension(line, false)?
-        );
-        let (path, size) = self.media(line, &name, false)?;
+        let ext = park_media::download::extension(line, false)?;
+        let name = format!("video_{}p.{}", line.quality, ext);
+        // Standalone video files are flattened into the download root and named
+        // after the work/chapter title. HLS playlists keep their nested layout
+        // because their segment folders are referenced relative to the playlist.
+        let flat = if ext.eq_ignore_ascii_case("m3u8") {
+            None
+        } else {
+            let work_title = plan.item["title"].as_str().unwrap_or("");
+            let chapter_title = plan
+                .chapters
+                .iter()
+                .find(|(id, _)| id == self.chapter)
+                .map(|(_, title)| title.as_str())
+                .or_else(|| {
+                    plan.item["chapters"].as_array().and_then(|list| {
+                        list.iter()
+                            .find(|c| c["id"] == self.chapter)
+                            .and_then(|c| c["title"].as_str())
+                    })
+                })
+                .unwrap_or("");
+            Some((
+                queue::flat_video_stem(work_title, chapter_title),
+                ext.to_owned(),
+            ))
+        };
+        let (path, size) = self.media(
+            line,
+            &name,
+            false,
+            flat.as_ref().map(|(stem, ext)| (stem.as_str(), ext.as_str())),
+        )?;
+        if flat.is_some() {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or(SourceFailure::Storage)?;
+            return Ok((size, name.to_owned(), true));
+        }
         let relative = path
             .strip_prefix(self.root)
             .ok()
             .and_then(Path::to_str)
             .ok_or(SourceFailure::Storage)?;
-        Ok((size, relative.to_owned()))
+        Ok((size, relative.to_owned(), false))
     }
-    fn media(&self, line: &VideoSource, name: &str, playlist: bool) -> Result<(PathBuf, u64)> {
-        let dir = self.write(|dir| Ok(dir.to_owned()))?;
+    fn media(
+        &self,
+        line: &VideoSource,
+        name: &str,
+        playlist: bool,
+        flat: Option<(&str, &str)>,
+    ) -> Result<(PathBuf, u64)> {
+        let dir = self.write(|dir, _| Ok(dir.to_owned()))?;
         let host = &self.service.routes;
         let session = host
             .sessions
@@ -417,7 +457,7 @@ impl ChapterJob<'_> {
             }
             save.await.map_err(SourceFailure::from)
         })?;
-        self.write(|dir| {
+        self.write(|dir, tx| {
             if part.parent() != Some(dir) {
                 return Err(queue::Error::Invalid);
             }
@@ -426,9 +466,21 @@ impl ChapterJob<'_> {
                 .and_then(|n| n.to_str())
                 .and_then(|n| n.strip_suffix(".part"))
                 .unwrap_or(name);
-            let file = dir.join(final_name);
-            io(fs::rename(&part, &file))?;
-            let mut size = io(file.metadata())?.len();
+            let source_file = dir.join(final_name);
+            if let Some((stem, ext)) = flat {
+                let base = self
+                    .root
+                    .parent()
+                    .and_then(Path::parent)
+                    .ok_or(queue::Error::Invalid)?;
+                let target_name = queue::flat_video_name(tx, base, stem, ext)?;
+                let target = base.join(&target_name);
+                io(fs::rename(&part, &target))?;
+                let size = io(target.metadata())?.len();
+                return Ok((target, size));
+            }
+            io(fs::rename(&part, &source_file))?;
+            let mut size = io(source_file.metadata())?.len();
             if final_name.ends_with(".m3u8") {
                 for asset in crate::offline::local_playlist(dir, final_name)
                     .map_err(|_| queue::Error::Invalid)?
@@ -438,7 +490,7 @@ impl ChapterJob<'_> {
                         .ok_or(queue::Error::Invalid)?;
                 }
             }
-            Ok((file, size))
+            Ok((source_file, size))
         })
     }
     fn comic(&self, title: &str, workers: usize) -> Result<u64> {
@@ -452,7 +504,7 @@ impl ChapterJob<'_> {
             self.request,
         )?;
         let pages = &chapter.pages;
-        let dir = self.write(|dir| Ok(dir.to_owned()))?;
+        let dir = self.write(|dir, _| Ok(dir.to_owned()))?;
         let old = pending_comic(&dir);
         let legacy: Vec<bool> = pages
             .iter()
@@ -492,7 +544,7 @@ impl ChapterJob<'_> {
             .collect();
         let bytes = serde_json::to_vec(&json!({"pages": entries, "legacy": legacy}))
             .map_err(|_| SourceFailure::Storage)?;
-        self.write(|dir| {
+        self.write(|dir, _| {
             if bytes.len() as u64 <= MAX_PENDING_COMIC {
                 atomic(dir, "pending.json", |file| file.write_all(&bytes))?;
             } else {
@@ -572,7 +624,7 @@ impl ChapterJob<'_> {
         }
         let bytes = serde_json::to_vec(&json!({"title":title,"pages":entries}))
             .map_err(|_| SourceFailure::Storage)?;
-        self.write(|dir| {
+        self.write(|dir, _| {
             atomic(dir, "pages.json", |file| file.write_all(&bytes))?;
             let _ = fs::remove_file(dir.join("pending.json"));
             Ok(())
@@ -615,7 +667,7 @@ impl ChapterJob<'_> {
         }
         let ticket = chapter.ticket(index, 0, false, Priority::Background);
         let image = ticket.wait(|| cancel.is_cancelled())?;
-        let size = self.write(|dir| {
+        let size = self.write(|dir, _| {
             let mut input = io(fs::File::open(image.file.path()))?;
             let size = io(input.metadata())?.len();
             atomic(dir, &name, |file| {
@@ -681,13 +733,13 @@ impl SourceService {
                 };
                 let (bytes, video) = retry_transfer(&request, || {
                     // 每次重试都核对暂停、删除和换线，不能用旧计划重新排队。
-                    job.write(|_| Ok(()))?;
+                    job.write(|_, _| Ok(()))?;
                     Ok(match plan.media.as_str() {
                         "comic" => (job.comic(title, pages.clamp(1, 8) as usize)?, None),
                         "novel" => (job.novel()?, None),
                         "video" => {
-                            let (size, path) = job.video(&plan)?;
-                            (size, Some(path))
+                            let (size, path, flat) = job.video(&plan)?;
+                            (size, Some((path, flat)))
                         }
                         "bundle" => (job.bundle(&plan)?, None),
                         _ => return Err(SourceFailure::Unsupported),
@@ -701,7 +753,8 @@ impl SourceService {
                     &work,
                     chapter,
                     bytes,
-                    video.as_deref(),
+                    video.as_ref().map(|(path, _)| path.as_str()),
+                    video.as_ref().is_some_and(|(_, flat)| *flat),
                     selection,
                 )
                 .map_err(|_| SourceFailure::Storage)?;

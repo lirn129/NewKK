@@ -4,7 +4,7 @@ mod settings;
 mod warm;
 pub use install::{compatible_manifest, release, PluginPreview};
 use park_net::{Sessions, Transport};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 pub struct Installed {
     pub key: String,
     #[serde(default)]
@@ -33,15 +33,46 @@ pub struct Installed {
 struct Registry {
     sources: Vec<Installed>,
 }
+#[derive(Serialize, Deserialize)]
+struct CachedManifest {
+    version: u32,
+    runtime: String,
+    digest: String,
+    manifest: Value,
+}
+
+const MANIFEST_CACHE_VERSION: u32 = 1;
+
+const RUNTIME_JS: &str = include_str!("../../../assets/runtime/park_runtime.js");
+const HOST_JS: &str = include_str!("host.js");
+
+/// Minimal site descriptor returned by `discovery_sites`; the manifest result is
+/// computed while holding a single gate lock and registry read.
+pub struct DiscoverySite {
+    pub key: String,
+    pub enabled: bool,
+    pub category_override: Option<String>,
+    pub manifest: Result<Value, Error>,
+}
+
+struct RegisteredCache {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    entries: Vec<Installed>,
+}
+
 pub struct SourceCatalog {
     root: PathBuf,
     polyfills: String,
+    runtime_tag: String,
     sessions: Arc<Sessions>,
     transport: Arc<Transport>,
     browser: Option<Arc<dyn BrowserTransport>>,
     app_compatibility: Mutex<Option<(String, u64)>>,
     writers: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     manifests: Mutex<HashMap<(String, String), Value>>,
+    registered_cache: Mutex<Option<RegisteredCache>>,
+    scripts: Mutex<HashMap<(String, String), String>>,
     warm: warm::WarmPool,
 }
 fn read_script(root: &Path, key: &str, digest: &str) -> Result<String, Error> {
@@ -85,21 +116,33 @@ pub fn installed_manifest(
     SourceRuntime::inspect(key, script.trim_start_matches('\u{feff}'), polyfills, call)
 }
 impl SourceCatalog {
+    fn runtime_tag(polyfills: &str) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(polyfills.as_bytes());
+        hasher.update(RUNTIME_JS.as_bytes());
+        hasher.update(HOST_JS.as_bytes());
+        format!("v{MANIFEST_CACHE_VERSION}:{:x}", hasher.finalize())
+    }
+
     pub fn new(
         root: &Path,
         polyfills: String,
         sessions: Arc<Sessions>,
         transport: Arc<Transport>,
     ) -> Self {
+        let runtime_tag = Self::runtime_tag(&polyfills);
         Self {
             root: root.to_owned(),
             polyfills,
+            runtime_tag,
             sessions,
             transport,
             browser: None,
             app_compatibility: Mutex::new(None),
             writers: Mutex::default(),
             manifests: Mutex::default(),
+            registered_cache: Mutex::default(),
+            scripts: Mutex::default(),
             warm: warm::WarmPool::default(),
         }
     }
@@ -110,15 +153,19 @@ impl SourceCatalog {
         transport: Arc<Transport>,
         browser: Arc<dyn BrowserTransport>,
     ) -> Self {
+        let runtime_tag = Self::runtime_tag(&polyfills);
         Self {
             root: root.to_owned(),
             polyfills,
+            runtime_tag,
             sessions,
             transport,
             browser: Some(browser),
             app_compatibility: Mutex::new(None),
             writers: Mutex::default(),
             manifests: Mutex::default(),
+            registered_cache: Mutex::default(),
+            scripts: Mutex::default(),
             warm: warm::WarmPool::default(),
         }
     }
@@ -141,6 +188,62 @@ impl SourceCatalog {
     pub fn is_compatible(&self, manifest: &Value) -> bool {
         self.ensure_compatible(manifest).is_ok()
     }
+    fn manifest_cache_path(&self, key: &str) -> PathBuf {
+        self.root.join("manifest_cache").join(format!("{key}.json"))
+    }
+    fn cached_manifest(&self, key: &str, digest: &str) -> Option<Value> {
+        if digest.is_empty() {
+            return None;
+        }
+        let cache_key = (key.to_owned(), digest.to_owned());
+        if let Ok(guard) = self.manifests.lock() {
+            if let Some(cached) = guard.get(&cache_key) {
+                return Some(cached.clone());
+            }
+        }
+        let raw = fs::read(self.manifest_cache_path(key)).ok()?;
+        let cached: CachedManifest = serde_json::from_slice(&raw).ok()?;
+        if cached.version != MANIFEST_CACHE_VERSION
+            || cached.runtime != self.runtime_tag
+            || !cached.digest.eq_ignore_ascii_case(digest)
+        {
+            return None;
+        }
+        if let Ok(mut guard) = self.manifests.lock() {
+            if guard.len() >= 256 {
+                guard.clear();
+            }
+            guard.insert(cache_key, cached.manifest.clone());
+        }
+        Some(cached.manifest)
+    }
+    fn store_manifest(&self, key: &str, digest: &str, manifest: &Value, persist: bool) {
+        if let Ok(mut guard) = self.manifests.lock() {
+            if guard.len() >= 256 {
+                guard.clear();
+            }
+            guard.insert((key.to_owned(), digest.to_owned()), manifest.clone());
+        }
+        if !persist || digest.is_empty() || !crate::source_key(key) {
+            return;
+        }
+        let path = self.manifest_cache_path(key);
+        if let Some(parent) = path.parent() {
+            if fs::create_dir_all(parent).is_err() {
+                return;
+            }
+        }
+        let entry = CachedManifest {
+            version: MANIFEST_CACHE_VERSION,
+            runtime: self.runtime_tag.clone(),
+            digest: digest.to_owned(),
+            manifest: manifest.clone(),
+        };
+        if let Ok(bytes) = serde_json::to_vec(&entry) {
+            // Best-effort cache: a corrupted/partial file simply causes a re-inspect.
+            let _ = fs::write(path, bytes);
+        }
+    }
     fn inspect_script_cached(
         &self,
         key: &str,
@@ -149,20 +252,86 @@ impl SourceCatalog {
     ) -> Result<(Value, String), Error> {
         let trimmed = script.trim_start_matches('\u{feff}');
         let digest = format!("{:x}", Sha256::digest(trimmed.as_bytes()));
-        let cache_key = (key.to_owned(), digest.clone());
-        if let Ok(guard) = self.manifests.lock() {
-            if let Some(cached) = guard.get(&cache_key) {
-                return Ok((cached.clone(), digest));
-            }
+        if let Some(manifest) = self.cached_manifest(key, &digest) {
+            return Ok((manifest, digest));
         }
         let manifest = SourceRuntime::inspect(key, trimmed, &self.polyfills, call)?;
-        if let Ok(mut guard) = self.manifests.lock() {
-            if guard.len() >= 256 {
-                guard.clear();
-            }
-            guard.insert(cache_key, manifest.clone());
-        }
+        self.store_manifest(key, &digest, &manifest, true);
         Ok((manifest, digest))
+    }
+    /// Resolve manifests for every enabled site with one lock and one registry read.
+    /// Cold-cache inspections run on a few workers (QuickJS leases allow up to 6).
+    pub fn discovery_sites(&self, call: Invocation) -> Result<Vec<DiscoverySite>, Error> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _gate = self.lock(false, &call)?;
+        let entries = self.installed()?;
+        if entries.len() <= 1 {
+            return Ok(entries
+                .into_iter()
+                .map(|entry| {
+                    let manifest = self.manifest_for_installed(&entry, call.clone());
+                    DiscoverySite {
+                        key: entry.key,
+                        enabled: entry.enabled != Some(false),
+                        category_override: entry.category_override,
+                        manifest,
+                    }
+                })
+                .collect());
+        }
+        let slots: Mutex<Vec<Option<DiscoverySite>>> =
+            Mutex::new((0..entries.len()).map(|_| None).collect());
+        let next = AtomicUsize::new(0);
+        let workers = entries.len().min(4);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let entries = &entries;
+                let slots = &slots;
+                let next = &next;
+                let call = call.clone();
+                scope.spawn(move || loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    if index >= entries.len() || call.check().is_err() {
+                        break;
+                    }
+                    let entry = &entries[index];
+                    let manifest = self.manifest_for_installed(entry, call.clone());
+                    let site = DiscoverySite {
+                        key: entry.key.clone(),
+                        enabled: entry.enabled != Some(false),
+                        category_override: entry.category_override.clone(),
+                        manifest,
+                    };
+                    if let Ok(mut guard) = slots.lock() {
+                        guard[index] = Some(site);
+                    }
+                });
+            }
+        });
+        call.check()?;
+        let mut sites = Vec::with_capacity(entries.len());
+        for slot in slots.into_inner().unwrap_or_default() {
+            if let Some(site) = slot {
+                sites.push(site);
+            }
+        }
+        Ok(sites)
+    }
+    fn manifest_for_installed(&self, entry: &Installed, call: Invocation) -> Result<Value, Error> {
+        if !entry.sha256.is_empty() {
+            if let Some(manifest) = self.cached_manifest(&entry.key, &entry.sha256) {
+                self.ensure_compatible(&manifest)?;
+                return Ok(manifest);
+            }
+        }
+        let script = self.script_cached(&entry.key, &entry.sha256)?;
+        let (manifest, digest) = self.inspect_script_cached(&entry.key, &script, call)?;
+        if !entry.sha256.is_empty() && !entry.sha256.eq_ignore_ascii_case(&digest) {
+            // Persist under the registry digest too when the script had a BOM.
+            self.store_manifest(&entry.key, &entry.sha256, &manifest, true);
+        }
+        self.ensure_compatible(&manifest)?;
+        Ok(manifest)
     }
     pub fn source_user_agent(&self, key: &str) -> Result<Option<String>, Error> {
         if !crate::source_key(key) {
@@ -176,17 +345,54 @@ impl SourceCatalog {
             .map(str::to_owned))
     }
     fn registered(&self) -> Result<Vec<Installed>, Error> {
-        let raw = match fs::read(self.root.join("sources.json")) {
-            Ok(v) => v,
+        let path = self.root.join("sources.json");
+        let meta = match fs::metadata(&path) {
+            Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(_) => return Err(Error::Storage),
         };
+        let len = meta.len();
+        let modified = meta.modified().ok();
+        if let Ok(guard) = self.registered_cache.lock() {
+            if let Some(cache) = guard.as_ref() {
+                if cache.len == len && cache.modified == modified {
+                    return Ok(cache.entries.clone());
+                }
+            }
+        }
+        let raw = fs::read(&path).map_err(|_| Error::Storage)?;
         let mut entries: Registry = serde_json::from_slice(&raw).map_err(|_| Error::Storage)?;
         if entries.sources.iter().any(|s| !crate::source_key(&s.key)) {
             return Err(Error::Config);
         }
         entries.sources.sort_by_key(|s| s.order);
+        if let Ok(mut guard) = self.registered_cache.lock() {
+            *guard = Some(RegisteredCache {
+                len,
+                modified,
+                entries: entries.sources.clone(),
+            });
+        }
         Ok(entries.sources)
+    }
+    fn script_cached(&self, key: &str, digest: &str) -> Result<String, Error> {
+        if digest.is_empty() {
+            return read_script(&self.root, key, digest);
+        }
+        let cache_key = (key.to_owned(), digest.to_owned());
+        if let Ok(guard) = self.scripts.lock() {
+            if let Some(script) = guard.get(&cache_key) {
+                return Ok(script.clone());
+            }
+        }
+        let script = read_script(&self.root, key, digest)?;
+        if let Ok(mut guard) = self.scripts.lock() {
+            if guard.len() >= 128 {
+                guard.clear();
+            }
+            guard.insert(cache_key, script.clone());
+        }
+        Ok(script)
     }
     pub fn installed(&self) -> Result<Vec<Installed>, Error> {
         let mut entries = self.registered()?;
@@ -200,9 +406,7 @@ impl SourceCatalog {
             .into_iter()
             .find(|s| s.key == key)
             .ok_or(Error::Config)?;
-        let script = read_script(&self.root, key, &entry.sha256)?;
-        let mut manifest = self.inspect_script_cached(key, &script, call)?.0;
-        self.ensure_compatible(&manifest)?;
+        let mut manifest = self.manifest_for_installed(&entry, call)?;
         if let Some(category) = entry.category_override {
             manifest["category"] = Value::String(category);
         }
@@ -221,11 +425,9 @@ impl SourceCatalog {
             .into_iter()
             .filter(|entry| wanted.contains(&entry.key))
         {
-            let script = read_script(&self.root, &entry.key, &entry.sha256)?;
-            let (manifest, _) = self.inspect_script_cached(&entry.key, &script, call.clone())?;
-            if self.ensure_compatible(&manifest).is_err() {
+            let Ok(manifest) = self.manifest_for_installed(&entry, call.clone()) else {
                 continue;
-            }
+            };
             if let Some(kind) = manifest["type"].as_str() {
                 kinds.insert(entry.key, kind.to_owned());
             }
@@ -239,10 +441,7 @@ impl SourceCatalog {
             .into_iter()
             .find(|s| s.key == key)
             .ok_or(Error::Config)?;
-        let script = read_script(&self.root, key, &source.sha256)?;
-        let manifest = self.inspect_script_cached(key, &script, call)?.0;
-        self.ensure_compatible(&manifest)?;
-        Ok(manifest)
+        self.manifest_for_installed(&source, call)
     }
     pub fn manifest_with_digest(
         &self,
@@ -346,7 +545,7 @@ impl SourceCatalog {
             .into_iter()
             .find(|s| s.key == key)
             .ok_or(Error::Config)?;
-        let bytes = read_script(&self.root, key, &source.sha256)?;
+        let bytes = self.script_cached(key, &source.sha256)?;
         let (manifest, sha_digest) = self.inspect_script_cached(key, &bytes, call.clone())?;
         self.ensure_compatible(&manifest)?;
         let digest = if source.sha256.is_empty() {

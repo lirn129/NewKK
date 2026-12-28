@@ -195,10 +195,10 @@ impl SourceService {
     }
     pub fn discovery_sources(&self, request: Arc<Request>) -> Result<String> {
         let mut result = Vec::new();
-        for entry in self.catalog.installed()? {
-            let call = plugins::budget(&request);
-            call.check()?;
-            match self.catalog.manifest(&entry.key, call) {
+        let call = plugins::budget(&request);
+        call.check()?;
+        for entry in self.catalog.discovery_sites(call)? {
+            match entry.manifest {
                 Ok(manifest) => {
                     let mut site = json!({
                         "key":entry.key, "name":manifest["name"], "category":entry.category_override.as_deref().or(manifest["category"].as_str()), "type":manifest["type"], "color":manifest["color"],
@@ -206,7 +206,7 @@ impl SourceService {
                         "feed":manifest["feeds"].as_array().is_some_and(|rows| !rows.is_empty()),
                         "entryFeed":manifest["feeds"].as_array().and_then(|feeds|
                             feeds.iter().find(|feed| feed["key"] == manifest["defaultFeed"]).or_else(|| feeds.first())),
-                        "description":manifest["description"], "linkPatterns":manifest["linkPatterns"], "idPattern":manifest["idPattern"], "enabled":entry.enabled!=Some(false),
+                        "description":manifest["description"], "linkPatterns":manifest["linkPatterns"], "idPattern":manifest["idPattern"], "enabled":entry.enabled,
                         "rankFeed":manifest["feeds"].as_array().and_then(|feeds|
                             ["rank","toplist","popular"].iter().find_map(|needle| feeds.iter()
                                 .filter_map(|feed| feed["key"].as_str())

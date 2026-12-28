@@ -306,13 +306,13 @@ onActivated(() => {
     <!-- Grid view -->
     <div v-else-if="view === 'grid'" class="work-grid mt-16" :style="{ '--card-min': `${Number(store.settings.gridColumns ?? 0) === 0 ? 176 : ({ 2: 300, 3: 236, 4: 192, 5: 162, 6: 138 } as Record<number, number>)[Number(store.settings.gridColumns)] ?? 176}px` }">
       <WorkCard
-        v-for="item in filtered"
+        v-for="(item, index) in filtered"
         :key="`${item.source}:${item.id}`"
         :work="workOf(item)"
         :source="item.source"
         show-site
         :progress="item.fraction"
-        :eager="true"
+        :eager="index < 6"
       />
     </div>
 

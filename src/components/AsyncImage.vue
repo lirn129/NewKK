@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ImageOff } from 'lucide-vue-next'
-import { api } from '../api'
+import { cachedImageUrl, forgetImageUrl, loadImageUrl } from '../imageCache'
+import { observeOnce } from '../lazyObserver'
 
 const props = withDefaults(
   defineProps<{
@@ -21,92 +22,49 @@ const resolved = ref('')
 const loaded = ref(false)
 const failed = ref(false)
 const visible = ref(props.eager)
-let observer: IntersectionObserver | null = null
+let stopObserving: (() => void) | null = null
 let disposed = false
-
-const resolvedCache = new Map<string, string>()
-const pendingCache = new Map<string, Promise<string>>()
-let activeLoads = 0
-const queue: (() => void)[] = []
-
-function pump() {
-  while (activeLoads < 6 && queue.length > 0) {
-    const task = queue.shift()!
-    activeLoads++
-    task()
-  }
-}
-
-function schedule<T>(job: () => Promise<T>): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    queue.push(() => {
-      job()
-        .then(resolve, reject)
-        .finally(() => {
-          activeLoads--
-          pump()
-        })
-    })
-    pump()
-  })
-}
-
-function cacheKey() {
-  return `${props.source}|${props.url}`
-}
+let requestId = 0
 
 async function resolveImage(force = false) {
   if (!props.url) {
     failed.value = true
     return
   }
-  const key = cacheKey()
-  if (!force && resolvedCache.has(key)) {
-    resolved.value = resolvedCache.get(key)!
-    return
+  const currentRequest = ++requestId
+  const source = props.source
+  const url = props.url
+  if (!force) {
+    const hit = cachedImageUrl(source, url)
+    if (hit) {
+      resolved.value = hit
+      return
+    }
   }
   failed.value = false
   loaded.value = false
-  let promise = force ? undefined : pendingCache.get(key)
-  if (!promise) {
-    promise = schedule(async () => {
-      const result = await api.loadImage(props.source, props.url)
-      return result.url
-    })
-    pendingCache.set(key, promise)
-  }
   try {
-    const url = await promise
-    pendingCache.delete(key)
-    resolvedCache.set(key, url)
-    if (!disposed) {
-      resolved.value = url
+    const result = await loadImageUrl(source, url, force)
+    if (disposed || currentRequest !== requestId) return
+    if (result) {
+      resolved.value = result
     }
   } catch {
-    pendingCache.delete(key)
-    if (!disposed) {
-      failed.value = true
-      emit('failed')
-    }
+    if (disposed || currentRequest !== requestId) return
+    failed.value = true
+    emit('failed')
   }
 }
 
 function startObserving() {
-  if (props.eager || typeof IntersectionObserver === 'undefined') {
+  if (props.eager || !root.value || typeof IntersectionObserver === 'undefined') {
     visible.value = true
     return
   }
-  observer = new IntersectionObserver(
-    (entries) => {
-      if (entries.some((entry) => entry.isIntersecting)) {
-        visible.value = true
-        observer?.disconnect()
-        observer = null
-      }
-    },
-    { rootMargin: '700px 300px' },
-  )
-  if (root.value) observer.observe(root.value)
+  stopObserving = observeOnce(root.value, () => {
+    stopObserving = null
+    visible.value = true
+  })
 }
 
 function onLoad() {
@@ -120,7 +78,7 @@ function onError() {
     retried = true
     resolved.value = ''
     loaded.value = false
-    resolvedCache.delete(cacheKey())
+    forgetImageUrl(props.source, props.url)
     void resolveImage(true)
     return
   }
@@ -132,14 +90,16 @@ onMounted(() => {
   retried = false
   startObserving()
   if (visible.value && props.url) {
-    if (resolvedCache.has(cacheKey())) resolved.value = resolvedCache.get(cacheKey())!
+    const hit = cachedImageUrl(props.source, props.url)
+    if (hit) resolved.value = hit
     else void resolveImage()
   }
 })
 
 onBeforeUnmount(() => {
   disposed = true
-  observer?.disconnect()
+  stopObserving?.()
+  stopObserving = null
 })
 
 watch(
@@ -149,8 +109,8 @@ watch(
     loaded.value = false
     failed.value = false
     resolved.value = ''
-    if (props.url && resolvedCache.has(cacheKey())) {
-      resolved.value = resolvedCache.get(cacheKey())!
+    if (props.url && cachedImageUrl(props.source, props.url)) {
+      resolved.value = cachedImageUrl(props.source, props.url)!
     } else if (visible.value) {
       void resolveImage()
     }
@@ -171,6 +131,7 @@ watch(visible, (value) => {
       :class="{ loaded }"
       :style="{ objectFit: fit === 'contain' ? 'contain' : 'cover' }"
       draggable="false"
+      decoding="async"
       @load="onLoad"
       @error="onError"
     />

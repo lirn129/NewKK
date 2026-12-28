@@ -2,7 +2,8 @@ mod catalog;
 mod crypto;
 mod engine;
 pub use catalog::{
-    compatible_manifest, installed_manifest, release, Installed, PluginPreview, SourceCatalog,
+    compatible_manifest, installed_manifest, release, DiscoverySite, Installed, PluginPreview,
+    SourceCatalog,
 };
 mod native_host;
 mod pool;

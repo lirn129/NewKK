@@ -22,13 +22,14 @@ use std::{
         Arc, Mutex, RwLock,
     },
 };
+use tokio_util::io::ReaderStream;
 use url::Url;
 
 pub struct ImageEntry {
     path: PathBuf,
     content_type: String,
     /// Keeps the temporary decoded image file alive for as long as it is registered.
-    _keep: Option<Arc<PageImage>>,
+    keep: Mutex<Option<Arc<PageImage>>>,
 }
 
 pub struct StreamEntry {
@@ -37,9 +38,15 @@ pub struct StreamEntry {
     session: Arc<PlaybackSession>,
 }
 
+#[derive(Default)]
+struct ImageStore {
+    entries: HashMap<String, Arc<ImageEntry>>,
+    by_path: HashMap<PathBuf, String>,
+    order: VecDeque<String>,
+}
+
 struct Inner {
-    images: RwLock<HashMap<String, Arc<ImageEntry>>>,
-    image_order: Mutex<VecDeque<String>>,
+    images: RwLock<ImageStore>,
     streams: RwLock<HashMap<String, StreamEntry>>,
     client: reqwest::Client,
     secret: String,
@@ -70,6 +77,18 @@ fn sniff_image_type(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// Sniff the leading magic bytes without reading the whole image file.
+fn sniff_image_file(path: &std::path::Path) -> String {
+    use std::io::Read;
+    let mut head = [0u8; 16];
+    let read = std::fs::File::open(path)
+        .and_then(|mut file| file.read(&mut head))
+        .unwrap_or(0);
+    sniff_image_type(&head[..read])
+        .unwrap_or("application/octet-stream")
+        .to_owned()
+}
+
 fn cors(response: &mut Response) {
     let headers = response.headers_mut();
     headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
@@ -92,18 +111,28 @@ async fn image_handler(
     if secret != inner.secret {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let entry = inner.images.read().ok().and_then(|map| map.get(&id).cloned());
+    let entry = inner
+        .images
+        .read()
+        .ok()
+        .and_then(|store| store.entries.get(&id).cloned());
     let Some(entry) = entry else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    match tokio::fs::read(&entry.path).await {
-        Ok(bytes) => {
-            let mut response = Response::builder()
+    match tokio::fs::File::open(&entry.path).await {
+        Ok(file) => {
+            // Stream the file to the WebView instead of buffering the whole image
+            // in memory for every request.
+            let length = file.metadata().await.ok().map(|meta| meta.len());
+            let mut builder = Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, entry.content_type.clone())
-                .header(header::CACHE_CONTROL, "private, max-age=3600")
-                .body(Body::from(bytes))
-                .unwrap();
+                .header(header::CACHE_CONTROL, "private, max-age=3600, immutable");
+            if let Some(length) = length {
+                builder = builder.header(header::CONTENT_LENGTH, length);
+            }
+            let body = Body::from_stream(ReaderStream::new(file));
+            let mut response = builder.body(body).unwrap();
             cors(&mut response);
             response
         }
@@ -221,8 +250,7 @@ impl MediaServer {
             .build()
             .map_err(|e| e.to_string())?;
         let inner = Arc::new(Inner {
-            images: RwLock::new(HashMap::new()),
-            image_order: Mutex::new(VecDeque::new()),
+            images: RwLock::new(ImageStore::default()),
             streams: RwLock::new(HashMap::new()),
             client,
             secret: secret.clone(),
@@ -258,23 +286,42 @@ impl MediaServer {
 
     /// Register a cached page image and return a URL the WebView can load.
     pub fn register_image(&self, path: PathBuf, keep: Option<Arc<PageImage>>) -> Result<String, String> {
-        let bytes = std::fs::read(&path).map_err(|e| format!("读取图片失败：{e}"))?;
-        let content_type = sniff_image_type(&bytes).unwrap_or("application/octet-stream").to_owned();
+        // Reuse the registration URL for an already registered path so the WebView
+        // can hit its image cache instead of re-downloading a fresh URL every time.
+        if let Ok(store) = self.inner.images.read() {
+            if let Some(id) = store.by_path.get(&path) {
+                if let Some(entry) = store.entries.get(id) {
+                    attach_keep(entry, keep);
+                    return Ok(format!("{}/image/{id}", self.base));
+                }
+            }
+        }
+        let content_type = sniff_image_file(&path);
         let id = self.next_id("i");
         let entry = Arc::new(ImageEntry {
-            path,
+            path: path.clone(),
             content_type,
-            _keep: keep,
+            keep: Mutex::new(keep),
         });
-        if let Ok(mut images) = self.inner.images.write() {
-            images.insert(id.clone(), entry);
-        }
-        if let Ok(mut order) = self.inner.image_order.lock() {
-            order.push_back(id.clone());
-            if order.len() > 800 {
-                if let Some(old) = order.pop_front() {
-                    if let Ok(mut images) = self.inner.images.write() {
-                        images.remove(&old);
+        if let Ok(mut store) = self.inner.images.write() {
+            if let Some(existing_id) = store.by_path.get(&path).cloned() {
+                if let Some(existing) = store.entries.get(&existing_id) {
+                    attach_keep(existing, entry.keep.lock().ok().and_then(|mut slot| slot.take()));
+                    return Ok(format!("{}/image/{existing_id}", self.base));
+                }
+            }
+            store.entries.insert(id.clone(), entry);
+            store.by_path.insert(path, id.clone());
+            store.order.push_back(id.clone());
+            while store.order.len() > 800 {
+                let Some(old) = store.order.pop_front() else { break };
+                if let Some(old_entry) = store.entries.remove(&old) {
+                    if store
+                        .by_path
+                        .get(&old_entry.path)
+                        .is_some_and(|mapped| mapped == &old)
+                    {
+                        store.by_path.remove(&old_entry.path);
                     }
                 }
             }
@@ -301,6 +348,15 @@ impl MediaServer {
             if let Some(entry) = streams.remove(sid) {
                 entry.session.revoke();
             }
+        }
+    }
+}
+
+fn attach_keep(entry: &ImageEntry, keep: Option<Arc<PageImage>>) {
+    let Some(keep) = keep else { return };
+    if let Ok(mut slot) = entry.keep.lock() {
+        if slot.is_none() {
+            *slot = Some(keep);
         }
     }
 }

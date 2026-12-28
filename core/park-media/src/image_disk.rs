@@ -11,7 +11,9 @@ use tokio_util::sync::CancellationToken;
 
 static DISK: Mutex<()> = Mutex::new(());
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static STORES_SINCE_TRIM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 const MAX_IMAGE: u64 = 20 * 1024 * 1024;
+const TRIM_EVERY_STORES: u64 = 64;
 
 /// 只处理应用缓存内归属明确的三个目录，不跟随链接或触及下载、分区和持久数据。
 pub fn cache_bytes(cache: &Path, home: bool, clear: bool) -> std::io::Result<u64> {
@@ -124,31 +126,40 @@ impl ImageCacheEntry {
         cache: &Path,
         token: &CancellationToken,
     ) -> Result<Option<ImageAsset>, Error> {
-        let snapshot = {
+        // Validate and open under the global lock, then copy without holding it:
+        // concurrent cache-hit image loads no longer serialize their file copies.
+        let file = {
             let _guard = DISK.lock().map_err(|_| Error::Storage)?;
             let Some(path) = self.path(false) else {
                 return Ok(None);
             };
-            let Ok(f) = fs::File::open(&path) else {
+            let Ok(file) = fs::File::open(&path) else {
                 return Ok(None);
             };
-            if !f
+            if !file
                 .metadata()
                 .is_ok_and(|m| (1..=MAX_IMAGE).contains(&m.len()))
             {
                 let _ = fs::remove_file(path);
                 return Ok(None);
             }
-            let mut temp = tempfile::NamedTempFile::new_in(cache).map_err(|_| Error::Storage)?;
-            std::io::copy(&mut f.take(MAX_IMAGE + 1), &mut temp).map_err(|_| Error::Storage)?;
-            temp
+            file
         };
-        let fingerprint = checksum(snapshot.path())?;
+        let mut input = file.take(MAX_IMAGE + 1);
+        let mut snapshot = tempfile::NamedTempFile::new_in(cache).map_err(|_| Error::Storage)?;
+        std::io::copy(&mut input, &mut snapshot).map_err(|_| Error::Storage)?;
         match prepare(PageFile::Temporary(snapshot), 0, false, cache, token) {
             Ok(asset) => Ok(Some(asset)),
             Err(Error::Cancelled) => Err(Error::Cancelled),
             Err(_) => {
-                self.remove_if(&fingerprint);
+                // Only hash the full file when validation fails, to decide whether
+                // this exact cached copy should be evicted. Successful cache hits
+                // avoid a second full read+SHA-256 pass over the image.
+                if let Some(path) = self.path(false) {
+                    if let Ok(fingerprint) = checksum(&path) {
+                        self.remove_if(&fingerprint);
+                    }
+                }
                 Ok(None)
             }
         }
@@ -178,7 +189,13 @@ impl ImageCacheEntry {
         if temp.write_all(bytes).is_err() || token.is_cancelled() {
             return;
         }
-        if temp.persist(path).is_ok() {
+        if temp.persist(path).is_ok()
+            && STORES_SINCE_TRIM.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+                >= TRIM_EVERY_STORES
+        {
+            STORES_SINCE_TRIM.store(0, std::sync::atomic::Ordering::Relaxed);
+            // Walking the whole cache directory on every image store is expensive;
+            // amortize the size scan over a batch of newly cached images.
             self.trim()
         }
     }

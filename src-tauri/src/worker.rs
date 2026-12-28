@@ -38,27 +38,23 @@ fn tick(state: &Arc<AppState>) {
     let works = limit("downloadTaskConcurrency", 1);
     let pages = limit("downloadConcurrency", 3);
 
-    let candidates: Vec<(String, String)> = state
-        .store
-        .library_works()
-        .map(|rows| {
-            rows.into_iter()
-                .filter(|work| {
-                    matches!(work.download_status, Some(0 | 1))
-                        && !work.invalid_download
-                        && work.pending_deletion.is_none()
-                })
-                .map(|work| (work.source, work.work_id))
-                .collect()
-        })
-        .unwrap_or_default();
-
     let active_count = state
         .running_downloads
         .lock()
         .map(|guard| guard.len())
         .unwrap_or(0);
     let mut slots_left = (sites as usize).saturating_sub(active_count).max(0);
+    if slots_left == 0 {
+        state.download_scanning.store(false, Ordering::SeqCst);
+        return;
+    }
+
+    // Poll only the download queue instead of loading the full library snapshot
+    // (works + history + chapters + JSON summaries) every 900 ms.
+    let candidates: Vec<(String, String)> = state
+        .store
+        .pending_download_targets()
+        .unwrap_or_default();
 
     for (source, work) in candidates {
         if slots_left == 0 {

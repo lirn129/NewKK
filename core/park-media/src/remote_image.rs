@@ -7,7 +7,7 @@ use park_net::{Request, Session, Transport};
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -383,10 +383,17 @@ impl RemoteImages {
                     return Ok(asset);
                 }
             }
-            let io = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|_| Error::Unavailable)?;
+            // Reuse one async runtime for all image fetches instead of building a
+            // brand-new Tokio runtime on every single image request.
+            static IMAGE_IO: LazyLock<std::result::Result<tokio::runtime::Runtime, std::io::Error>> =
+                LazyLock::new(|| {
+                    tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(2)
+                        .thread_name("park-image-io")
+                        .enable_all()
+                        .build()
+                });
+            let io = IMAGE_IO.as_ref().map_err(|_| Error::Unavailable)?;
             let mut last = Error::Unavailable;
             for retry in 0..3 {
                 if token.is_cancelled() {
@@ -456,7 +463,7 @@ impl RemoteImages {
                     if !prefer_browser {
                         match Self::fetch_native(
                             &loader,
-                            &io,
+                            io,
                             &url,
                             &headers,
                             strips,

@@ -215,8 +215,10 @@ async function open() {
   pageEls.length = 0
   currentPage.value = 0
   try {
-    const progress = await api.chapterProgress(source.value, work.value, chapter.value).catch(() => null)
-    const chapterInfo = await api.openComicChapter(source.value, work.value, chapter.value, true)
+    const [progress, chapterInfo] = await Promise.all([
+      api.chapterProgress(source.value, work.value, chapter.value).catch(() => null),
+      api.openComicChapter(source.value, work.value, chapter.value, true),
+    ])
     if (disposed) {
       void api.closeComicChapter(chapterInfo.token)
       return

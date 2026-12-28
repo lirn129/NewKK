@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   AlertTriangle,
@@ -67,7 +67,16 @@ const moreErrorsOpen = ref(false)
 
 let runId = 0
 let activeJobs = 0
+let requestSeq = 0
 const pendingJobs: (() => void)[] = []
+const activeRequests = new Set<string>()
+
+function cancelActiveRequests() {
+  for (const requestId of [...activeRequests]) {
+    activeRequests.delete(requestId)
+    void api.cancelRequest(requestId).catch(() => undefined)
+  }
+}
 
 function pump() {
   while (activeJobs < 5 && pendingJobs.length > 0) {
@@ -154,10 +163,15 @@ function runSite(key: string, keyword: string, page: number, cursor: unknown, to
   }
   enqueue(async () => {
     if (token !== runId) return
+    const requestId = `search:${token}:${key}:${page}:${++requestSeq}`
+    activeRequests.add(requestId)
     try {
-      const result = await api.browse<WorkPage>(key, 'search', [
-        { keyword, page, cursor: cursor ?? null, filters: {}, common: {} },
-      ])
+      const result = await api.browse<WorkPage>(
+        key,
+        'search',
+        [{ keyword, page, cursor: cursor ?? null, filters: {}, common: {} }],
+        requestId,
+      )
       if (token !== runId) return
       const items = workPageItems(result)
       if (page === 1) state.items = items
@@ -172,6 +186,10 @@ function runSite(key: string, keyword: string, page: number, cursor: unknown, to
       state.status = 'done'
     } catch (error: any) {
       if (token !== runId) return
+      if (error?.code === 'cancelled') {
+        if (page === 1) state.status = 'idle'
+        return
+      }
       if (page === 1) {
         state.status = 'error'
         state.error = error?.message ?? '搜索失败'
@@ -179,6 +197,7 @@ function runSite(key: string, keyword: string, page: number, cursor: unknown, to
         state.error = error?.message ?? '加载更多失败'
       }
     } finally {
+      activeRequests.delete(requestId)
       if (token === runId) state.loadingMore = false
     }
   })
@@ -204,6 +223,7 @@ async function doSearch(raw?: string) {
   activeTab.value = 'all'
   moreErrorsOpen.value = false
   const token = ++runId
+  cancelActiveRequests()
   pendingJobs.length = 0
   resetStates()
   refs.value = []
@@ -223,6 +243,7 @@ async function doSearch(raw?: string) {
 function refresh() {
   if (!submitted.value) return
   const token = ++runId
+  cancelActiveRequests()
   pendingJobs.length = 0
   for (const key of eligibleKeys.value) {
     delete siteStates[key]
@@ -331,6 +352,11 @@ const activeState = computed(() => siteStates[activeTab.value])
 watch(domain, () => {
   // Only react while this search page is the active route.
   if (submitted.value && route.name === 'search') doSearch(submitted.value)
+})
+
+onBeforeUnmount(() => {
+  cancelActiveRequests()
+  pendingJobs.length = 0
 })
 
 onMounted(() => {

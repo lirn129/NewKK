@@ -59,6 +59,24 @@ pub fn prepare(
     if pixels == 0 || pixels > 40_000_000 {
         return Err(Error::Limit);
     }
+    // The common cover/page path needs no pixel transform or animation check:
+    // return the file after header parsing instead of decoding the whole image.
+    if strips <= 1 && !crop {
+        let temporary_bytes = if matches!(input, PageFile::Temporary(_)) {
+            std::fs::metadata(input.path())
+                .map_err(|_| Error::Storage)?
+                .len()
+        } else {
+            0
+        };
+        return Ok(ImageAsset {
+            file: input,
+            width,
+            height,
+            format,
+            temporary_bytes,
+        });
+    }
     let mut stream = reader(input.path())?;
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(192 * 1024 * 1024);
@@ -99,7 +117,7 @@ pub fn prepare(
     let orientation = decoder.orientation().map_err(|_| Error::InvalidImage)?;
     let mut image = image::DynamicImage::from_decoder(decoder).map_err(|_| Error::InvalidImage)?;
     checked(call)?;
-    if animated || (strips <= 1 && !crop) {
+    if animated {
         let temporary_bytes = if matches!(input, PageFile::Temporary(_)) {
             std::fs::metadata(input.path())
                 .map_err(|_| Error::Storage)?

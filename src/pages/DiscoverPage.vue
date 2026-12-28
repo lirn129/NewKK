@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onActivated, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   ArrowRight,
@@ -127,7 +127,30 @@ interface ShelfJob {
 // filling the page progressively.
 const SHELF_CONCURRENCY = 4
 let shelfActive = 0
+let shelfRequestSeq = 0
 const shelfQueue: ShelfJob[] = []
+const activeShelfRequests = new Map<string, string>()
+
+function cancelShelfRequests(keep?: Set<string>) {
+  for (const [siteKey, requestId] of [...activeShelfRequests]) {
+    if (keep?.has(siteKey)) continue
+    activeShelfRequests.delete(siteKey)
+    void api.cancelRequest(requestId).catch(() => undefined)
+    const state = shelves[siteKey]
+    if (state && state.loading && state.items.length === 0) {
+      state.loading = false
+      state.error = ''
+    }
+  }
+  if (!keep) {
+    shelfQueue.length = 0
+    return
+  }
+  for (let index = shelfQueue.length - 1; index >= 0; index--) {
+    const job = shelfQueue[index]!
+    if (!keep.has(job.siteKey)) shelfQueue.splice(index, 1)
+  }
+}
 
 function pumpShelfQueue() {
   while (shelfActive < SHELF_CONCURRENCY && shelfQueue.length > 0) {
@@ -136,11 +159,15 @@ function pumpShelfQueue() {
     shelfActive++
     const site = store.siteMap.get(job.siteKey)
     const options = defaultOptionsFor((site?.entryFeed as any)?.options)
+    const requestId = `shelf:${job.siteKey}:${++shelfRequestSeq}`
+    activeShelfRequests.set(job.siteKey, requestId)
     api
-      .browse<{ items?: WorkItem[]; sections?: { title: string; items: WorkItem[] }[]; hasNext?: boolean }>(job.siteKey, 'feed', [
-        job.feedKey,
-        { page: 1, cursor: null, options, common: {} },
-      ])
+      .browse<{ items?: WorkItem[]; sections?: { title: string; items: WorkItem[] }[]; hasNext?: boolean }>(
+        job.siteKey,
+        'feed',
+        [job.feedKey, { page: 1, cursor: null, options, common: {} }],
+        requestId,
+      )
       .then((page) => {
         if (shelves[job.siteKey] !== job.state) return
         job.state.items = workPageItems(page).slice(0, 14)
@@ -151,9 +178,11 @@ function pumpShelfQueue() {
       .catch((error) => {
         if (shelves[job.siteKey] !== job.state) return
         job.state.loading = false
+        if (error?.code === 'cancelled') return
         job.state.error = error?.message ?? '加载失败'
       })
       .finally(() => {
+        if (activeShelfRequests.get(job.siteKey) === requestId) activeShelfRequests.delete(job.siteKey)
         shelfActive--
         pumpShelfQueue()
       })
@@ -183,6 +212,7 @@ function loadVisible(force = false) {
 
 async function reloadAll() {
   refreshing.value = true
+  cancelShelfRequests()
   for (const site of visibleSites.value) delete shelves[site.key]
   loadVisible(true)
   await loadLibrary()
@@ -191,7 +221,7 @@ async function reloadAll() {
 
 async function loadLibrary() {
   try {
-    library.value = await api.libraryList()
+    library.value = await api.continueWorks(12)
   } catch {
     library.value = []
   }
@@ -228,6 +258,7 @@ watch(
   () => [filteredSites.value.map((s) => s.key).join(','), visibleCount.value] as const,
   () => {
     heroIndex.value = 0
+    cancelShelfRequests(new Set(visibleSites.value.map((site) => site.key)))
     loadVisible()
   },
 )
@@ -249,11 +280,21 @@ onMounted(async () => {
 })
 
 onActivated(() => {
-  // Shelves stay exactly as they were; only the "continue watching" shelf refreshes.
-  if (loadedOnce) void loadLibrary()
+  // Shelves stay exactly as they were; only unfinished shelves and the
+  // "continue watching" shelf refresh.
+  if (loadedOnce) {
+    loadVisible()
+    void loadLibrary()
+  }
+})
+
+onDeactivated(() => {
+  // Do not keep consuming plugin leases while the user browses another page.
+  cancelShelfRequests()
 })
 
 onBeforeUnmount(() => {
+  cancelShelfRequests()
   if (heroTimer) window.clearInterval(heroTimer)
 })
 
@@ -444,7 +485,6 @@ const heroStyle = computed(() => {
             :key="work.id"
             :work="work"
             :source="site.key"
-            :eager="true"
           />
         </div>
       </section>

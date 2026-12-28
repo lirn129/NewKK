@@ -102,14 +102,30 @@ async function loadUsage() {
   }
 }
 
+async function refreshActive() {
+  // Poll only the in-flight tasks instead of reloading the whole library snapshot.
+  const active = rows.value.filter((row) => isActive(row) && !row.work.invalidDownload)
+  if (active.length === 0) return
+  const updates = await Promise.all(
+    active.map(async (row) => {
+      const info = await api.downloadInfo(row.work.source, row.work.id).catch(() => null)
+      return { row, info }
+    }),
+  )
+  for (const { row, info } of updates) {
+    if (info) row.info = info
+  }
+}
+
 function schedule() {
   if (disposed) return
   if (timer) window.clearTimeout(timer)
+  if (activeCount.value === 0) return
   timer = window.setTimeout(async () => {
     if (disposed) return
-    await load(true)
+    await refreshActive()
     if (!disposed) schedule()
-  }, activeCount.value > 0 ? 1500 : 6000)
+  }, 1500)
 }
 
 async function togglePause(row: TaskRow) {
@@ -228,9 +244,8 @@ onMounted(async () => {
 
 onActivated(() => {
   if (!loadedOnce) return
-  void load(true)
+  void load(true).then(schedule)
   void loadUsage()
-  schedule()
 })
 
 onDeactivated(() => {

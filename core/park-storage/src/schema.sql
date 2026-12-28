@@ -56,5 +56,8 @@ CREATE TABLE IF NOT EXISTS tavern_sessions (
     data_json TEXT NOT NULL, updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_tavern_sessions_updated ON tavern_sessions(updated_at);
 CREATE INDEX IF NOT EXISTS idx_works_favorite ON works (favorite);
+CREATE INDEX IF NOT EXISTS idx_works_favorite_time ON works (favorite, favorited_at DESC);
+CREATE INDEX IF NOT EXISTS idx_history_time ON history (time DESC);
+CREATE INDEX IF NOT EXISTS idx_chapters_work_sort ON chapters (source, work_id, sort, chapter_id);
 CREATE INDEX IF NOT EXISTS idx_chapters_fetch ON chapters (date_fetch);
 PRAGMA user_version = 10;

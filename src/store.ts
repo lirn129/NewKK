@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { computed, reactive, ref, watch } from 'vue'
 import { api, type BootstrapData, type SiteInfo, type WorkDetail, type WorkItem } from './api'
-import { setLocale, tr } from './i18n'
+import { ensureLocale, setLocale, tr } from './i18n'
 import { errorText } from './utils'
 
 export interface ToastItem {
@@ -90,6 +90,7 @@ export const useAppStore = defineStore('app', () => {
       sources.value = data.sources
       cacheEpoch.value++
       applyAppearance()
+      await ensureLocale(String(settings.language ?? 'zh-Hans'))
       ready.value = true
       void refreshLibrary()
     } catch (error) {
@@ -129,11 +130,12 @@ export const useAppStore = defineStore('app', () => {
 
   async function refreshLibrary() {
     try {
-      const [list, categories] = await Promise.all([api.libraryList(), api.libraryCategories()])
+      // Only favorite membership is needed by the shell; category counts are
+      // fetched by the library page itself, so avoid a full library snapshot.
+      const favorites = await api.favoriteKeys()
       const keys = new Set<string>()
-      for (const item of list) if (item.favorite) keys.add(keyOf(item.source, item.id))
+      for (const [source, id] of favorites) keys.add(keyOf(source, id))
       favoriteKeys.value = keys
-      libraryCategories.value = categories
       libraryVersion.value++
     } catch {
       /* library can be empty before first work is saved */
@@ -168,7 +170,14 @@ export const useAppStore = defineStore('app', () => {
   }
 
   function rememberPreview(source: string, work: WorkItem | WorkDetail) {
-    previews.set(keyOf(source, String(work.id)), work)
+    const key = keyOf(source, String(work.id))
+    previews.delete(key)
+    previews.set(key, work)
+    while (previews.size > 200) {
+      const oldest = previews.keys().next().value
+      if (oldest === undefined) break
+      previews.delete(oldest)
+    }
   }
 
   function previewOf(source: string, id: string) {

@@ -10,7 +10,7 @@ use park_ffi::{
     SourceImages, TavernOutput,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, value::RawValue, Value};
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -48,13 +48,10 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, ApiError> + Send + 'static,
 {
-    // The shared plugin runtime performs blocking QuickJS/network work, so run it
-    // on a dedicated OS thread instead of occupying a runtime worker.
-    let (sender, receiver) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
-        let _ = sender.send(job());
-    });
-    receiver
+    // The shared plugin runtime performs blocking QuickJS/network work. Use the
+    // runtime's pooled blocking executor instead of spawning a fresh OS thread for
+    // every single command (image loads and progress saves are very frequent).
+    tokio::task::spawn_blocking(job)
         .await
         .map_err(|_| ApiError::new("internal", "后台任务异常中断"))?
 }
@@ -157,12 +154,64 @@ fn filter_work_value(filter: &ContentFilter, source: &str, value: &mut Value) {
     }
 }
 
+/// Precompiled per-site reference patterns. Building this index reads and
+/// compiles link/id patterns once instead of on every palette keystroke.
+pub struct RefSite {
+    source: String,
+    category: String,
+    links: Vec<regex::Regex>,
+    id_pattern: Option<regex::Regex>,
+}
+
+fn build_ref_index(sources: &str) -> Vec<RefSite> {
+    let parsed: Value = serde_json::from_str(sources).unwrap_or(Value::Null);
+    let mut sites = Vec::new();
+    for site in parsed.as_array().into_iter().flatten() {
+        if site["detail"] != true || site["enabled"] == false {
+            continue;
+        }
+        let Some(source) = site["key"].as_str() else { continue };
+        let links = site["linkPatterns"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|pattern| !pattern.trim().is_empty())
+            .filter_map(|pattern| regex::Regex::new(pattern).ok())
+            .collect();
+        let id_pattern = site["idPattern"]
+            .as_str()
+            .filter(|pattern| !pattern.trim().is_empty())
+            .and_then(|pattern| regex::Regex::new(pattern).ok());
+        sites.push(RefSite {
+            source: source.to_owned(),
+            category: site["category"].as_str().unwrap_or("").to_owned(),
+            links,
+            id_pattern,
+        });
+    }
+    sites
+}
+
+fn ref_index(st: &AppState) -> Result<Arc<Vec<RefSite>>, ApiError> {
+    if let Ok(guard) = st.ref_index.lock() {
+        if let Some(index) = guard.as_ref() {
+            return Ok(index.clone());
+        }
+    }
+    let raw = st.discovery_sources()?;
+    let index = Arc::new(build_ref_index(&raw));
+    if let Ok(mut guard) = st.ref_index.lock() {
+        *guard = Some(index.clone());
+    }
+    Ok(index)
+}
+
 /// Extract work references (links first, then IDs) without launching plugins.
-fn work_identifier(pattern: &str, text: &str) -> Option<String> {
-    if pattern.trim().is_empty() || text.is_empty() || text.len() > 32768 || !text.bytes().any(|b| b.is_ascii_digit()) {
+fn work_identifier_re(re: &regex::Regex, text: &str) -> Option<String> {
+    if text.is_empty() || text.len() > 32768 || !text.bytes().any(|b| b.is_ascii_digit()) {
         return None;
     }
-    let re = regex::Regex::new(pattern).ok()?;
     let captures = re.captures(text)?;
     if captures.get(0)?.as_str() != text {
         return None;
@@ -186,7 +235,7 @@ fn work_identifier(pattern: &str, text: &str) -> Option<String> {
 pub async fn bootstrap(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
     let st = state.inner().clone();
     blocking(move || {
-        let sources = st.service.discovery_sources(Request::new())?;
+        let sources = st.discovery_sources()?;
         let sources: Value = serde_json::from_str(&sources)
             .map_err(|_| ApiError::new("parse", "站点清单解析失败"))?;
         let settings = st.settings();
@@ -247,7 +296,8 @@ pub async fn download_directory(state: State<'_, Arc<AppState>>) -> Result<Value
 pub async fn refresh_sites(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
     let st = state.inner().clone();
     blocking(move || {
-        let sources = st.service.discovery_sources(Request::new())?;
+        st.invalidate_source_caches();
+        let sources = st.discovery_sources()?;
         serde_json::from_str(&sources).map_err(|_| ApiError::new("parse", "站点清单解析失败"))
     })
     .await
@@ -266,14 +316,57 @@ pub async fn site_manifest(
     .await
 }
 
+struct RequestRegistration {
+    state: Arc<AppState>,
+    id: String,
+    request: Arc<Request>,
+}
+
+impl RequestRegistration {
+    fn register(
+        state: Arc<AppState>,
+        request_id: Option<String>,
+    ) -> (Arc<Request>, Option<Self>) {
+        let request = Request::new();
+        let registration = request_id.map(|id| {
+            if let Ok(mut map) = state.requests.lock() {
+                if let Some(previous) = map.insert(id.clone(), request.clone()) {
+                    previous.cancel();
+                }
+            }
+            Self {
+                state: state.clone(),
+                id,
+                request: request.clone(),
+            }
+        });
+        (request, registration)
+    }
+}
+
+impl Drop for RequestRegistration {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.state.requests.lock() {
+            if map
+                .get(&self.id)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.request))
+            {
+                map.remove(&self.id);
+            }
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn browse(
     state: State<'_, Arc<AppState>>,
     source: String,
     method: String,
     args: Value,
-) -> Result<Value, ApiError> {
+    request_id: Option<String>,
+) -> Result<Box<RawValue>, ApiError> {
     let st = state.inner().clone();
+    let (request, _registration) = RequestRegistration::register(st.clone(), request_id);
     blocking(move || {
         let parsed = parse_method(&method)?;
         let filter_after = matches!(
@@ -282,16 +375,24 @@ pub async fn browse(
         );
         let result = st
             .service
-            .browse(source.clone(), parsed, args.to_string(), Request::new())?;
+            .browse(source.clone(), parsed, args.to_string(), request)?;
         if let Some(content) = result.content {
-            let mut value: Value = serde_json::from_str(&content)
-                .map_err(|_| ApiError::new("parse", "站点返回了无法识别的数据"))?;
             if filter_after {
+                let mut value: Value = serde_json::from_str(&content)
+                    .map_err(|_| ApiError::new("parse", "站点返回了无法识别的数据"))?;
                 if let Ok(filter) = st.filter.lock() {
                     filter_work_value(&filter, &source, &mut value);
                 }
+                let encoded = serde_json::to_string(&value)
+                    .map_err(|_| ApiError::new("internal", "站点数据编码失败"))?;
+                RawValue::from_string(encoded)
+                    .map_err(|_| ApiError::new("parse", "站点返回了无法识别的数据"))
+            } else {
+                // Pass JSON straight through to the WebView without parsing and
+                // re-serializing large detail/ranking payloads in two layers.
+                RawValue::from_string(content)
+                    .map_err(|_| ApiError::new("parse", "站点返回了无法识别的数据"))
             }
-            Ok(value)
         } else if let Some(confirmation) = result.confirmation {
             Err(ApiError::new(
                 "confirmation_required",
@@ -317,30 +418,14 @@ pub async fn search_work_refs(
         if text.is_empty() || text.len() > 32768 {
             return Ok(json!([]));
         }
-        let sources: Value = serde_json::from_str(
-            &st.service.discovery_sources(Request::new())?,
-        )
-        .map_err(|_| ApiError::new("parse", "站点清单解析失败"))?;
+        let sites = ref_index(&st)?;
         let domain = domain.unwrap_or_default();
         let allow_id = links_only != Some(true) && text.bytes().any(|b| b.is_ascii_digit());
         let mut links = Vec::new();
         let mut ids = Vec::new();
-        for site in sources.as_array().into_iter().flatten() {
-            if site["detail"] != true || site["enabled"] == false {
-                continue;
-            }
-            let Some(source) = site["key"].as_str() else { continue };
+        for site in sites.iter() {
             let mut found = Vec::new();
-            for pattern in site["linkPatterns"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-            {
-                if pattern.trim().is_empty() {
-                    continue;
-                }
-                let Ok(re) = regex::Regex::new(pattern) else { continue };
+            for re in &site.links {
                 for captures in re.captures_iter(&text).take(7) {
                     if let Some(id) = captures.get(usize::from(captures.len() > 1)) {
                         found.push((captures.get(0).unwrap().start(), id.as_str().to_owned()));
@@ -351,7 +436,7 @@ pub async fn search_work_refs(
             let mut seen = std::collections::HashSet::new();
             for (_, id) in found {
                 if !id.trim().is_empty() && seen.insert(id.clone()) {
-                    links.push((source.to_owned(), id));
+                    links.push((site.source.clone(), id));
                     if links.len() == 6 {
                         break;
                     }
@@ -360,13 +445,14 @@ pub async fn search_work_refs(
             if allow_id
                 && links.len() < 6
                 && ids.len() < 6
-                && (domain.is_empty() || site["category"] == domain.as_str())
+                && (domain.is_empty() || site.category == domain)
             {
-                if let Some(id) = site["idPattern"]
-                    .as_str()
-                    .and_then(|pattern| work_identifier(pattern, &text))
+                if let Some(id) = site
+                    .id_pattern
+                    .as_ref()
+                    .and_then(|re| work_identifier_re(re, &text))
                 {
-                    ids.push((source.to_owned(), id));
+                    ids.push((site.source.clone(), id));
                 }
             }
         }
@@ -866,6 +952,7 @@ pub async fn library_list(state: State<'_, Arc<AppState>>) -> Result<Value, ApiE
     blocking(move || {
         let works = se(st.store.library_works())?;
         let history = se(st.store.work_card_history())?;
+        let mut summaries = se(st.store.stored_work_summaries())?;
         let mut history_map: HashMap<(String, String), (f32, HistoryPosition)> = HashMap::new();
         for row in history {
             history_map.insert(
@@ -875,7 +962,8 @@ pub async fn library_list(state: State<'_, Arc<AppState>>) -> Result<Value, ApiE
         }
         let mut result = Vec::with_capacity(works.len());
         for work in works {
-            let summary: Value = se(st.store.stored_work(work.source.clone(), work.work_id.clone()))?
+            let summary: Value = summaries
+                .remove(&(work.source.clone(), work.work_id.clone()))
                 .and_then(|raw| serde_json::from_str(&raw).ok())
                 .unwrap_or(Value::Null);
             let hist = history_map.get(&(work.source.clone(), work.work_id.clone()));
@@ -907,6 +995,59 @@ pub async fn library_list(state: State<'_, Arc<AppState>>) -> Result<Value, ApiE
         Ok(Value::Array(result))
     })
     .await
+}
+
+#[tauri::command]
+pub async fn continue_works(
+    state: State<'_, Arc<AppState>>,
+    limit: Option<u32>,
+) -> Result<Value, ApiError> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let works = se(st.store.continue_works(limit.unwrap_or(12)))?;
+        Ok(Value::Array(
+            works
+                .into_iter()
+                .map(|work| {
+                    json!({
+                        "source": work.source,
+                        "id": work.id,
+                        "title": work.title,
+                        "favorite": false,
+                        "downloaded": false,
+                        "invalidDownload": false,
+                        "pendingDeletion": Value::Null,
+                        "downloadStatus": Value::Null,
+                        "readerMode": Value::Null,
+                        "media": work.media,
+                        "categoryNames": [],
+                        "historyMs": work.history_ms,
+                        "historyChapter": work.history_chapter,
+                        "historyPage": work.history_page,
+                        "chapters": [],
+                        "contentDomain": Value::Null,
+                        "itemKind": work.item_kind,
+                        "fraction": work.fraction,
+                        "historyTimeMs": work.history_ms,
+                        "historyPageCount": work.history_page_count,
+                        "historyPosition": Value::Null,
+                        "summary": work.summary.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()),
+                    })
+                })
+                .collect(),
+        ))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn favorite_keys(state: State<'_, Arc<AppState>>) -> Result<Value, ApiError> {
+    let keys = se(state.store.favorite_keys())?;
+    Ok(Value::Array(
+        keys.into_iter()
+            .map(|(source, id)| json!([source, id]))
+            .collect(),
+    ))
 }
 
 #[tauri::command]
@@ -1161,7 +1302,12 @@ pub async fn set_plugin_enabled(
     enabled: bool,
 ) -> Result<(), ApiError> {
     let st = state.inner().clone();
-    blocking(move || Ok(st.service.set_plugin_enabled(key, enabled, Request::new())?)).await
+    blocking(move || {
+        st.service.set_plugin_enabled(key, enabled, Request::new())?;
+        st.invalidate_source_caches();
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1172,7 +1318,12 @@ pub async fn move_plugin(
     after: bool,
 ) -> Result<(), ApiError> {
     let st = state.inner().clone();
-    blocking(move || Ok(st.service.move_plugin(key, anchor, after, Request::new())?)).await
+    blocking(move || {
+        st.service.move_plugin(key, anchor, after, Request::new())?;
+        st.invalidate_source_caches();
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1486,6 +1637,7 @@ pub async fn backup_restore(
             password.filter(|p| !p.is_empty()),
             Request::new(),
         ))?;
+        st.invalidate_source_caches();
         Ok(Value::Array(
             sources
                 .into_iter()
@@ -1721,6 +1873,14 @@ pub async fn export_comic(
 }
 
 #[tauri::command]
-pub async fn cancel_request(_state: State<'_, Arc<AppState>>) -> Result<(), ApiError> {
+pub async fn cancel_request(
+    state: State<'_, Arc<AppState>>,
+    request_id: String,
+) -> Result<(), ApiError> {
+    if let Ok(mut map) = state.requests.lock() {
+        if let Some(request) = map.remove(&request_id) {
+            request.cancel();
+        }
+    }
     Ok(())
 }

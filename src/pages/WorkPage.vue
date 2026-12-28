@@ -194,23 +194,18 @@ async function loadDetail() {
 
 async function loadProgressAndLibrary() {
   try {
-    const [resumeData, readData, library] = await Promise.all([
+    const [resumeData, readData, info, favorite] = await Promise.all([
       api.detailResume(source.value, workId.value).catch(() => null),
       api.readChapterIds(source.value, workId.value).catch(() => []),
-      api.libraryList().catch(() => []),
+      api.downloadInfo(source.value, workId.value).catch(() => null),
+      api.isFavorite(source.value, workId.value).catch(() => null),
     ])
     resume.value = resumeData
     readIds.value = new Set(readData)
-    const downloadSet = new Set<string>()
-    for (const item of library) {
-      if (item.source === source.value && item.id === workId.value && item.downloaded) downloadSet.add(item.id)
-      if (item.source === source.value && item.id === workId.value && item.favorite) store.markFavorite(source.value, workId.value, true)
-    }
-    downloadedIds.value = downloadSet
-    if (downloadSet.has(workId.value)) {
-      downloadInfo.value = await api.downloadInfo(source.value, workId.value).catch(() => null)
-    } else {
-      downloadInfo.value = null
+    downloadInfo.value = info
+    downloadedIds.value = info ? new Set([workId.value]) : new Set<string>()
+    if (favorite === true && !store.isFavorite(source.value, workId.value)) {
+      store.markFavorite(source.value, workId.value, true)
     }
   } catch {
     /* non-critical */

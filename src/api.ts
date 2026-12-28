@@ -350,8 +350,10 @@ export const api = {
   downloadDirectory: () => call<{ path: string; custom: boolean }>('download_directory'),
   refreshSites: () => call<SiteInfo[]>('refresh_sites'),
   siteManifest: (source: string) => call<SiteManifest>('site_manifest', { source }),
-  browse: <T = any>(source: string, method: string, args: unknown[]) =>
-    call<T>('browse', { source, method, args }),
+  browse: <T = any>(source: string, method: string, args: unknown[], requestId?: string) =>
+    call<T>('browse', { source, method, args, requestId: requestId ?? null }),
+  cancelRequest: (requestId: string) => call<void>('cancel_request', { requestId }),
+  continueWorks: (limit = 12) => call<SavedWork[]>('continue_works', { limit }),
   searchWorkRefs: (query: string, domain = '', linksOnly = false) =>
     call<{ source: string; id: string }[]>('search_work_refs', { query, domain, linksOnly }),
   loadImage: (source: string, url: string) => call<{ url: string }>('load_image', { source, url }),
@@ -443,6 +445,7 @@ export const api = {
     call<void>('mark_chapters_read', { source, work, chapters, read }),
 
   libraryList: () => call<SavedWork[]>('library_list'),
+  favoriteKeys: () => call<[string, string][]>('favorite_keys'),
   libraryCategories: () => call<CategoryRow[]>('library_categories'),
   nameCategory: (id: number | null, name: string) => call<void>('name_category', { id, name }),
   removeCategory: (id: number) => call<void>('remove_category', { id }),

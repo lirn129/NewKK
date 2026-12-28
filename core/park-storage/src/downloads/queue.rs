@@ -187,7 +187,7 @@ pub fn with_chapter<T>(
     chapter: &str,
     expected: &Path,
     selection: Option<&Value>,
-    operation: impl FnOnce(&Path) -> Result<T>,
+    operation: impl FnOnce(&Path, &rusqlite::Transaction<'_>) -> Result<T>,
 ) -> Result<T> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let plan = plan(&tx, source, work)?;
@@ -220,7 +220,7 @@ pub fn with_chapter<T>(
     if !dir.is_dir() || dir.canonicalize().map_err(|_| Error::Unavailable)? != dir {
         return Err(Error::Invalid);
     }
-    let result = operation(&dir)?;
+    let result = operation(&dir, &tx)?;
     tx.commit()?;
     Ok(result)
 }
@@ -345,6 +345,7 @@ pub fn finish_chapter(
     chapter: &str,
     bytes: u64,
     video_file: Option<&str>,
+    video_flat: bool,
     selection: Option<&Value>,
 ) -> Result<bool> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -362,14 +363,26 @@ pub fn finish_chapter(
         t["completed"] = serde_json::json!([]);
     }
     if let Some(path) = video_file {
+        let file = Path::new(path);
         if t["media"] != "video"
-            || !Path::new(path)
+            || !file
                 .components()
                 .all(|c| matches!(c, Component::Normal(_)))
+            || (video_flat && file.parent() != Some(Path::new("")))
         {
             return Err(Error::Invalid);
         }
-        t["videoFiles"][chapter] = Value::from(path);
+        if let Some(files) = t["videoFiles"].as_object_mut() {
+            files.remove(chapter);
+        }
+        if let Some(files) = t["flatVideoFiles"].as_object_mut() {
+            files.remove(chapter);
+        }
+        if video_flat {
+            t["flatVideoFiles"][chapter] = Value::from(path);
+        } else {
+            t["videoFiles"][chapter] = Value::from(path);
+        }
     }
     let completed = t["completed"].as_array_mut().ok_or(Error::Invalid)?;
     if !completed.iter().any(|c| c == chapter) {

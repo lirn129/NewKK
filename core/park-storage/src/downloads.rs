@@ -1,7 +1,7 @@
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 mod queue;
@@ -23,6 +23,218 @@ type Result<T> = std::result::Result<T, Error>;
 
 fn hash(id: &str) -> String {
     format!("{:x}", Sha256::digest(id.as_bytes()))
+}
+
+fn clean_filename_part(value: &str, max_bytes: usize) -> String {
+    let clean: String = value
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let collapsed = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim_matches([' ', '.']);
+    let mut out = String::new();
+    for c in trimmed.chars() {
+        if out.len() + c.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(c);
+    }
+    out.trim_matches([' ', '.']).to_owned()
+}
+
+/// 生成扁平视频文件名的主体（不含扩展名）：默认使用作品标题，
+/// 章节标题与作品标题不同（多集/分集）时追加 ` - 章节标题`。
+pub fn flat_video_stem(work_title: &str, chapter_title: &str) -> String {
+    let work = clean_filename_part(work_title, 90);
+    let chapter = clean_filename_part(chapter_title, 60);
+    let work = if work.is_empty() { "video".to_owned() } else { work };
+    let stem = if !chapter.is_empty() && chapter != work {
+        format!("{work} - {chapter}")
+    } else {
+        work
+    };
+    let base = stem.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reserved = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ["COM", "LPT"].iter().any(|prefix| {
+            base.strip_prefix(prefix)
+                .is_some_and(|v| v.chars().count() == 1 && "123456789¹²³".contains(v))
+        });
+    if reserved {
+        format!("_{stem}")
+    } else {
+        stem
+    }
+}
+
+/// 在下载根目录为扁平视频选择不冲突的文件名；同名任务或已有文件时追加序号。
+pub fn flat_video_name(db: &Connection, base: &Path, stem: &str, ext: &str) -> Result<String> {
+    let ext = ext.trim_start_matches('.');
+    if ext.is_empty()
+        || ext.len() > 12
+        || !ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        || !base.is_dir()
+    {
+        return Err(Error::Invalid);
+    }
+    let mut used = HashSet::new();
+    let mut query = db.prepare("SELECT json FROM download_tasks")?;
+    let rows = query.query_map([], |row| row.get::<_, String>(0))?;
+    for row in rows {
+        let raw = row?;
+        let Ok(task) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if let Some(files) = task["flatVideoFiles"].as_object() {
+            for value in files.values() {
+                if let Some(name) = value.as_str() {
+                    used.insert(name.to_owned());
+                }
+            }
+        }
+    }
+    for index in 1..=10000u32 {
+        let suffix = if index == 1 {
+            String::new()
+        } else {
+            format!(" ({index})")
+        };
+        let candidate = format!("{stem}{suffix}.{ext}");
+        if !used.contains(&candidate) && !base.join(&candidate).exists() {
+            return Ok(candidate);
+        }
+    }
+    Err(Error::Unavailable)
+}
+
+fn prune_empty_dirs(start: &Path, base: &Path) {
+    if !start.starts_with(base) {
+        return;
+    }
+    let mut current = start.to_path_buf();
+    while current != base && current.starts_with(base) {
+        if fs::remove_dir(&current).is_err() {
+            break;
+        }
+        let Some(parent) = current.parent() else { break };
+        current = parent.to_path_buf();
+    }
+}
+
+/// 将旧版嵌套目录中的已完成视频迁移到下载根目录，并使用作品标题命名。
+/// `.m3u8` 播放列表需要同目录分片资源，保留原布局。
+pub fn migrate_flat_videos(db: &mut Connection) -> Result<u64> {
+    let rows: Vec<(String, String, String, String)> = {
+        let mut query =
+            db.prepare("SELECT uid,source,json,dir FROM download_tasks WHERE json_extract(json,'$.media')='video'")?;
+        let mapped = query.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut moved = 0u64;
+    for (uid, source, raw, dir) in rows {
+        let Ok(mut data) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let prefix = format!("{source}:");
+        let Some(work) = uid.strip_prefix(&prefix) else {
+            continue;
+        };
+        let entries: Vec<(String, String)> = data["videoFiles"]
+            .as_object()
+            .map(|files| {
+                files
+                    .iter()
+                    .filter_map(|(id, path)| {
+                        path.as_str().map(|p| (id.clone(), p.to_owned()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if entries.is_empty() {
+            continue;
+        }
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Ok(work_dir) = owned_directory(&tx, &source, work, Path::new(&dir)) else {
+            continue;
+        };
+        let Some(base) = work_dir.parent().and_then(Path::parent) else {
+            continue;
+        };
+        let work_title = data["item"]["title"].as_str().unwrap_or("").to_owned();
+        let chapter_titles: std::collections::HashMap<String, String> = data["chapters"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| {
+                Some((
+                    c["id"].as_str()?.to_owned(),
+                    c["title"].as_str().unwrap_or("").to_owned(),
+                ))
+            })
+            .collect();
+        let mut changed = false;
+        for (chapter, relative) in entries {
+            if data["flatVideoFiles"][chapter.as_str()].as_str().is_some() {
+                continue;
+            }
+            let rel = Path::new(&relative);
+            if rel.components().any(|c| !matches!(c, Component::Normal(_))) {
+                continue;
+            }
+            let old_path = work_dir.join(rel);
+            let ext = old_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("");
+            if ext.eq_ignore_ascii_case("m3u8") {
+                continue;
+            }
+            let Ok(canonical) = old_path.canonicalize() else {
+                continue;
+            };
+            if !canonical.starts_with(&work_dir) || !canonical.is_file() {
+                continue;
+            }
+            let chapter_title = chapter_titles
+                .get(&chapter)
+                .map(String::as_str)
+                .unwrap_or("");
+            let stem = flat_video_stem(&work_title, chapter_title);
+            let Ok(name) = flat_video_name(&tx, base, &stem, ext) else {
+                continue;
+            };
+            let target = base.join(&name);
+            if fs::rename(&canonical, &target).is_err() {
+                continue;
+            }
+            data["flatVideoFiles"][chapter.as_str()] = Value::from(name);
+            if let Some(files) = data["videoFiles"].as_object_mut() {
+                files.remove(&chapter);
+            }
+            changed = true;
+            moved += 1;
+        }
+        if changed {
+            tx.execute(
+                "UPDATE download_tasks SET json=? WHERE uid=? AND source=?",
+                params![data.to_string(), uid, source],
+            )?;
+        }
+        tx.commit()?;
+    }
+    Ok(moved)
 }
 
 /// 调用方持有写事务。重复添加同一章不会清除完成记录或移动原文件。
@@ -405,11 +617,34 @@ fn delete_selected(
         // File removal stays best-effort and only runs after the path passes the
         // ownership checks; an unavailable base directory simply means nothing to remove.
         if let Ok(root) = owned_directory(&tx, source, work, &dir) {
+            let base = root.parent().and_then(Path::parent);
+            if data["media"] == "video" {
+                if let (Some(base), Some(files)) =
+                    (base, data["flatVideoFiles"].as_object())
+                {
+                    for value in files.values() {
+                        if let Some(name) = value.as_str() {
+                            let file = Path::new(name);
+                            if file.parent() == Some(Path::new(""))
+                                && file.components().all(|c| matches!(c, Component::Normal(_)))
+                            {
+                                let _ = remove_owned(&base.join(file), false);
+                            }
+                        }
+                    }
+                }
+            }
             let _ = remove_owned(&root, true);
+            if let (Some(base), Some(parent)) = (base, root.parent()) {
+                if parent.starts_with(base) {
+                    let _ = fs::remove_dir(parent);
+                }
+            }
         }
         tx.execute("DELETE FROM download_tasks WHERE uid=?", [&uid])?;
     } else {
         let root = owned_directory(&tx, source, work, &dir)?;
+        let base = root.parent().and_then(Path::parent);
         let video = data["media"] == "video";
         for id in &scope {
             let folder = if video {
@@ -418,6 +653,26 @@ fn delete_selected(
                 hash(id)
             };
             if video {
+                if let Some(value) = data["flatVideoFiles"].get(id) {
+                    let name = value.as_str().ok_or(Error::Invalid)?;
+                    let file = Path::new(name);
+                    if !file.components().all(|c| matches!(c, Component::Normal(_)))
+                        || file.parent() != Some(Path::new(""))
+                    {
+                        return Err(Error::Invalid);
+                    }
+                    let other_uses =
+                        data["flatVideoFiles"].as_object().is_some_and(|files| {
+                            files
+                                .iter()
+                                .any(|(key, v)| !scope.contains(key) && v == name)
+                        });
+                    if !other_uses {
+                        if let Some(base) = base {
+                            remove_owned(&base.join(file), false)?;
+                        }
+                    }
+                }
                 if let Some(name) = data["videoFiles"].get(id).and_then(Value::as_str) {
                     let file = Path::new(name);
                     if !file.components().all(|c| matches!(c, Component::Normal(_))) {
@@ -437,6 +692,9 @@ fn delete_selected(
             }
             remove_owned(&root.join(folder), true)?;
         }
+        if let Some(base) = base {
+            prune_empty_dirs(&root, base);
+        }
         data["chapters"]
             .as_array_mut()
             .ok_or(Error::Invalid)?
@@ -454,7 +712,7 @@ fn delete_selected(
         }
         data["total"] = Value::from(data["chapters"].as_array().map_or(0, Vec::len));
         data["done"] = Value::from(data["completed"].as_array().map_or(0, Vec::len));
-        for name in ["videoFiles", "bundleNodes"] {
+        for name in ["videoFiles", "flatVideoFiles", "bundleNodes"] {
             if let Some(map) = data[name].as_object_mut() {
                 map.retain(|id, _| !scope.contains(id));
             }

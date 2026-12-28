@@ -148,11 +148,11 @@ const coverAspect = computed(() => {
   max-width: 128px;
   padding: 2px 8px 2px 3px;
   border-radius: 9px;
-  background: rgba(10, 12, 20, 0.58);
+  background: rgba(10, 12, 20, 0.72);
   color: rgba(255, 255, 255, 0.92);
   font-size: 11px;
   font-weight: 650;
-  backdrop-filter: blur(10px);
+  /* Avoid a per-card backdrop blur: dozens of blurred layers are very costly while scrolling. */
   border: 1px solid rgba(255, 255, 255, 0.08);
 }
 .site-pill .site-avatar {
@@ -166,12 +166,11 @@ const coverAspect = computed(() => {
   height: 30px;
   padding: 0 7px;
   border-radius: 10px;
-  background: rgba(10, 12, 20, 0.66);
+  background: rgba(10, 12, 20, 0.76);
   color: #fff;
   font-size: 14px;
   font-weight: 800;
   font-style: italic;
-  backdrop-filter: blur(10px);
   border: 1px solid rgba(255, 255, 255, 0.1);
 }
 .rank-pill.top {

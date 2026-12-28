@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import Hls from 'hls.js'
+import type Hls from 'hls.js'
 import {
   AlertTriangle,
   ArrowLeft,
@@ -68,6 +68,18 @@ const showResumePrompt = ref(false)
 let shouldAutoplay = false
 
 let hls: Hls | null = null
+let hlsCtor: typeof import('hls.js').default | null = null
+
+// hls.js is ~500KB; load it only when an actual HLS stream needs playback.
+async function ensureHls() {
+  if (hlsCtor) return hlsCtor
+  try {
+    hlsCtor = (await import('hls.js')).default
+  } catch {
+    hlsCtor = null
+  }
+  return hlsCtor
+}
 let hideTimer: number | undefined
 let progressTimer: number | undefined
 let lastSaved = 0
@@ -264,7 +276,7 @@ async function startPlayback() {
     resumeAt.value = progress?.position && progress.position > 5 ? progress.position : 0
     loadingPlayback.value = false
     await nextTick()
-    attachMedia()
+    await attachMedia()
   } catch (e: any) {
     loadingPlayback.value = false
     waiting.value = false
@@ -272,7 +284,7 @@ async function startPlayback() {
   }
 }
 
-function attachMedia() {
+async function attachMedia() {
   const video = videoEl.value
   const info = playback.value
   if (!video || !info) return
@@ -300,7 +312,9 @@ function attachMedia() {
     }
   }
   if (/\.m3u8($|\?)/i.test(url) || isHlsUrl.value) {
-    if (Hls.isSupported()) {
+    const Hls = await ensureHls()
+    if (disposed || playback.value !== info) return
+    if (Hls && Hls.isSupported()) {
       hls = new Hls({
         enableWorker: true,
         lowLatencyMode: false,
@@ -492,7 +506,10 @@ function onLoadedMetadata() {
   duration.value = Number.isFinite(video.duration) ? video.duration : 0
 }
 
-function onTimeUpdate() {
+let timeUpdateFrame = 0
+
+function applyTimeUpdate() {
+  timeUpdateFrame = 0
   const video = videoEl.value
   if (!video) return
   currentTime.value = video.currentTime
@@ -500,8 +517,14 @@ function onTimeUpdate() {
     // ended handler handles this
   }
   if (video.buffered.length > 0) {
-    buffered.value = video.buffered.end(video.buffered.length - 1)
+    const end = video.buffered.end(video.buffered.length - 1)
+    if (Math.abs(end - buffered.value) > 0.05) buffered.value = end
   }
+}
+
+function onTimeUpdate() {
+  if (timeUpdateFrame) return
+  timeUpdateFrame = requestAnimationFrame(applyTimeUpdate)
 }
 
 function onPlaying() {
@@ -637,6 +660,7 @@ onBeforeUnmount(() => {
   disposed = true
   window.removeEventListener('keydown', onKey)
   window.clearTimeout(hideTimer)
+  if (timeUpdateFrame) cancelAnimationFrame(timeUpdateFrame)
   if (progressTimer) window.clearInterval(progressTimer)
   if (playing.value) void saveProgress(true)
   void stopSession()

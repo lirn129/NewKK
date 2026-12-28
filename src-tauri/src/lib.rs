@@ -45,6 +45,9 @@ pub struct AppState {
     pub settings: Mutex<Value>,
     pub filter: Mutex<Arc<ContentFilter>>,
     pub image_loaders: Mutex<HashMap<String, Arc<park_ffi::SourceImages>>>,
+    pub sources_cache: Mutex<Option<String>>,
+    pub ref_index: Mutex<Option<Arc<Vec<commands::RefSite>>>>,
+    pub requests: Mutex<HashMap<String, Arc<Request>>>,
     pub chapters: Mutex<ChapterRegistry>,
     pub lines: Mutex<HashMap<String, Arc<park_ffi::VideoLines>>>,
     pub running_downloads: Mutex<HashMap<(String, String), Arc<Request>>>,
@@ -80,6 +83,30 @@ impl AppState {
 
     pub fn settings(&self) -> Value {
         self.settings.lock().map(|s| s.clone()).unwrap_or_else(|_| json!({}))
+    }
+
+    /// Building the source discovery list reads and hashes every installed plugin
+    /// script, so keep the result until plugin enablement or order changes.
+    pub fn discovery_sources(&self) -> Result<String, SourceFailure> {
+        if let Ok(guard) = self.sources_cache.lock() {
+            if let Some(cached) = guard.as_ref() {
+                return Ok(cached.clone());
+            }
+        }
+        let fresh = self.service.discovery_sources(Request::new())?;
+        if let Ok(mut guard) = self.sources_cache.lock() {
+            *guard = Some(fresh.clone());
+        }
+        Ok(fresh)
+    }
+
+    pub fn invalidate_source_caches(&self) {
+        if let Ok(mut guard) = self.sources_cache.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.ref_index.lock() {
+            *guard = None;
+        }
     }
 
     pub fn settings_path(&self) -> PathBuf {
@@ -335,11 +362,12 @@ pub fn init_state_with_dirs(
     let mut settings = read_settings(&settings_path);
     let before = settings.clone();
     merge_defaults(&mut settings);
-    let _ = fs::write(
-        &settings_path,
-        serde_json::to_vec_pretty(&settings).unwrap_or_default(),
-    );
-    let _ = before;
+    if settings != before {
+        let _ = fs::write(
+            &settings_path,
+            serde_json::to_vec_pretty(&settings).unwrap_or_default(),
+        );
+    }
 
     if settings["siteDnsFallback"] == true {
         service.set_site_dns_fallback(true);
@@ -362,6 +390,9 @@ pub fn init_state_with_dirs(
         settings: Mutex::new(settings),
         filter: Mutex::new(filter),
         image_loaders: Mutex::new(HashMap::new()),
+        sources_cache: Mutex::new(None),
+        ref_index: Mutex::new(None),
+        requests: Mutex::new(HashMap::new()),
         chapters: Mutex::new(ChapterRegistry::default()),
         lines: Mutex::new(HashMap::new()),
         running_downloads: Mutex::new(HashMap::new()),
@@ -417,6 +448,15 @@ fn _assert_io(e: io::Error) -> String {
 
 pub fn run() {
     tauri::Builder::default()
+        // Keep this plugin registered first so a second launch exits before any
+        // window or shared core state is created.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
@@ -437,6 +477,8 @@ pub fn run() {
             commands::refresh_sites,
             commands::site_manifest,
             commands::browse,
+            commands::cancel_request,
+            commands::continue_works,
             commands::search_work_refs,
             commands::load_image,
             commands::open_comic_chapter,
@@ -457,6 +499,7 @@ pub fn run() {
             commands::read_chapter_ids,
             commands::mark_chapters_read,
             commands::library_list,
+            commands::favorite_keys,
             commands::library_categories,
             commands::name_category,
             commands::remove_category,
@@ -501,7 +544,6 @@ pub fn run() {
             commands::tavern_models,
             commands::export_comic,
             commands::delete_read_downloads,
-            commands::cancel_request,
         ])
         .run(tauri::generate_context!())
         .expect("error while running NewKK");

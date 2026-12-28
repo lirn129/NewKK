@@ -267,7 +267,7 @@ impl ChapterJob<'_> {
         if bytes.len() > 16 * 1024 * 1024 {
             return Err(SourceFailure::Unsupported);
         }
-        self.write(|dir| atomic(dir, "bundle.json", |f| f.write_all(&bytes)))
+        self.write(|dir, _| atomic(dir, "bundle.json", |f| f.write_all(&bytes)))
     }
     pub(super) fn bundle(&self, plan: &queue::DownloadPlan) -> Result<u64> {
         let manifest = self.service.catalog.manifest(
@@ -291,7 +291,7 @@ impl ChapterJob<'_> {
         if contents.entries.is_empty() && contents.blocks.is_empty() {
             return Err(SourceFailure::Unavailable);
         }
-        let dir = self.write(|d| Ok(d.to_owned()))?;
+        let dir = self.write(|d, _| Ok(d.to_owned()))?;
         let old = read_local(&dir, "bundle.json", 16 * 1024 * 1024)?;
         let prior: HashMap<_, _> = old
             .as_ref()
@@ -395,7 +395,7 @@ impl ChapterJob<'_> {
                 park_media::download::select(&lines.grant, &Value::Null, 0, id)?.clone()
             };
             let name = format!("{stem}.{}", park_media::download::extension(&line, true)?);
-            let (_, bytes) = self.media(&line, &name, true)?;
+            let (_, bytes) = self.media(&line, &name, true, None)?;
             return Ok((name, bytes));
         }
         let voice = raw["voice"].as_str();
@@ -428,7 +428,7 @@ impl ChapterJob<'_> {
                     move |_, _| ResolvedImage::from_page(&asset, &[&defaults, &asset["headers"]]),
                 )
                 .wait(|| self.request.cancelled.is_cancelled())?;
-            let size = self.write(|dir| {
+            let size = self.write(|dir, _| {
                 let mut input = io(fs::File::open(image.file.path()))?;
                 let len = io(input.metadata())?.len();
                 atomic(dir, &name, |f| {
@@ -485,7 +485,7 @@ impl ChapterJob<'_> {
         {
             return Err(SourceFailure::Unsupported);
         }
-        self.write(|dir| atomic(dir, &name, |f| f.write_all(&bytes)))?;
+        self.write(|dir, _| atomic(dir, &name, |f| f.write_all(&bytes)))?;
         Ok((name, bytes.len() as u64))
     }
     fn chunks(&self, name: &str, resource: &Value, image: bool) -> Result<u64> {
@@ -498,7 +498,7 @@ impl ChapterJob<'_> {
             return Err(SourceFailure::Unsupported);
         }
         let part = format!("{name}.{}.part", digest(&json!([key, size]).to_string()));
-        let (dir, mut offset) = self.write(|dir| {
+        let (dir, mut offset) = self.write(|dir, _| {
             let file = dir.join(&part);
             match fs::symlink_metadata(&file) {
                 Ok(m)
@@ -522,7 +522,7 @@ impl ChapterJob<'_> {
                 &[resource.clone(), json!(offset)],
             )?;
             let bytes = super::super::album::media_chunk(&chunk, size - offset)?;
-            self.write(|dir| {
+            self.write(|dir, _| {
                 let mut file = io(fs::OpenOptions::new()
                     .create(true)
                     .append(true)
@@ -544,7 +544,7 @@ impl ChapterJob<'_> {
                 &self.request.cancelled,
             )?;
         }
-        self.write(|dir| io(fs::rename(dir.join(&part), dir.join(name))))?;
+        self.write(|dir, _| io(fs::rename(dir.join(&part), dir.join(name))))?;
         Ok(size)
     }
 }

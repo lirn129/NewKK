@@ -14,10 +14,25 @@ const route = useRoute()
 const content = ref<HTMLElement | null>(null)
 const scrollPositions = new Map<string, number>()
 let restoringScroll = false
+let scrollFrame = 0
+
+function rememberScroll(path: string, top: number) {
+  scrollPositions.delete(path)
+  scrollPositions.set(path, top)
+  while (scrollPositions.size > 200) {
+    const oldest = scrollPositions.keys().next().value
+    if (oldest === undefined) break
+    scrollPositions.delete(oldest)
+  }
+}
 
 function onScroll() {
-  if (restoringScroll || !content.value) return
-  scrollPositions.set(route.fullPath, content.value.scrollTop)
+  if (restoringScroll || !content.value || scrollFrame) return
+  scrollFrame = requestAnimationFrame(() => {
+    scrollFrame = 0
+    if (restoringScroll || !content.value) return
+    rememberScroll(route.fullPath, content.value.scrollTop)
+  })
 }
 
 function onKey(event: KeyboardEvent) {
@@ -65,7 +80,7 @@ watch(
     requestAnimationFrame(() => {
       restoringScroll = false
       if (content.value && !route.meta.immersive) {
-        scrollPositions.set(route.fullPath, content.value.scrollTop)
+        rememberScroll(route.fullPath, content.value.scrollTop)
       }
     })
   },
@@ -77,7 +92,10 @@ onMounted(() => {
   window.addEventListener('keydown', onKey)
 })
 
-onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKey)
+  if (scrollFrame) cancelAnimationFrame(scrollFrame)
+})
 </script>
 
 <template>

@@ -97,6 +97,20 @@ pub struct WorkCardHistory {
     pub fraction: f32,
 }
 
+pub struct ContinueWork {
+    pub source: String,
+    pub id: String,
+    pub title: String,
+    pub media: String,
+    pub item_kind: Option<String>,
+    pub history_ms: i64,
+    pub history_chapter: Option<String>,
+    pub history_page: i64,
+    pub history_page_count: i64,
+    pub fraction: f32,
+    pub summary: Option<String>,
+}
+
 impl WorkCardHistory {
     fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         let history = HistoryPosition::from_row(row)?;
@@ -499,6 +513,9 @@ impl ProgressStore {
             "SELECT c.name FROM work_categories wc JOIN categories c ON c.id=wc.category_id
             WHERE wc.source=? AND wc.work_id=? ORDER BY c.sort,c.id",
         )?;
+        let mut chapter_list = tx.prepare(
+            "SELECT chapter_id,title FROM chapters WHERE source=?1 AND work_id=?2 ORDER BY sort,chapter_id",
+        )?;
         let mut rows = query.query([])?;
         let mut works = Vec::new();
         let mut active = None;
@@ -541,8 +558,7 @@ impl ProgressStore {
             } else {
                 let item: serde_json::Value = serde_json::from_str(&row.get::<_, String>(8)?)
                     .map_err(|_| StorageError::CorruptDatabase)?;
-                let mut list=tx.prepare("SELECT chapter_id,title FROM chapters WHERE source=?1 AND work_id=?2 ORDER BY sort,chapter_id")?;
-                let mut chapters = list
+                let mut chapters = chapter_list
                     .query_map(params![source, work_id], |r| {
                         Ok(OfflineChapter {
                             id: r.get(0)?,
@@ -853,11 +869,22 @@ impl ProgressStore {
         )?;
         let task: serde_json::Value =
             serde_json::from_str(&raw).map_err(|_| StorageError::InvalidDownload)?;
-        let name = task["videoFiles"][&key.chapter_id]
-            .as_str()
-            .ok_or(StorageError::UnavailableDownload)?;
-        let path = asset(&root, name)?;
-        if path != root.join(name) {
+        let (directory, name) = if let Some(name) = task["flatVideoFiles"][key.chapter_id.as_str()].as_str() {
+            let base = root
+                .parent()
+                .and_then(Path::parent)
+                .ok_or(StorageError::InvalidDownload)?;
+            (base.to_path_buf(), name)
+        } else {
+            (
+                root.clone(),
+                task["videoFiles"][key.chapter_id.as_str()]
+                    .as_str()
+                    .ok_or(StorageError::UnavailableDownload)?,
+            )
+        };
+        let path = asset(&directory, name)?;
+        if path != directory.join(name) {
             return Err(StorageError::InvalidDownload);
         }
         let resources = if path.extension().is_some_and(|s| s == "m3u8") {
@@ -905,6 +932,213 @@ impl ProgressStore {
 }
 
 impl ProgressStore {
+    pub fn migrate_flat_videos(&self) -> Result<u64, StorageError> {
+        let mut db = self.lock()?;
+        park_storage::downloads::migrate_flat_videos(&mut db)
+            .map_err(|_| StorageError::IoFailure)
+    }
+
+    /// Temporary chapter/staging directory used while downloading or cleaning up;
+    /// final standalone videos live in the download root instead.
+    pub fn video_staging_dir(&self, key: ChapterKey) -> Result<PathBuf, StorageError> {
+        let db = self.lock()?;
+        let (dir, raw): (String, String) = db
+            .query_row(
+                "SELECT dir,json FROM download_tasks WHERE source=? AND uid=?",
+                params![key.source, format!("{}:{}", key.source, key.work_id)],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or(StorageError::UnavailableDownload)?;
+        let task: serde_json::Value =
+            serde_json::from_str(&raw).map_err(|_| StorageError::InvalidDownload)?;
+        if task["item"]["source"].as_str() != Some(key.source.as_str())
+            || task["item"]["id"].as_str() != Some(key.work_id.as_str())
+        {
+            return Err(StorageError::InvalidDownload);
+        }
+        let work_dir = park_storage::downloads::owned_directory(
+            &db,
+            &key.source,
+            &key.work_id,
+            Path::new(&dir),
+        )
+        .map_err(|_| StorageError::UnavailableDownload)?;
+        if task["media"] != "video" {
+            return Ok(work_dir);
+        }
+        let single = task["item"]["singleChapterId"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .unwrap_or("_");
+        let has_chapters = task["item"]["chapters"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty());
+        if !has_chapters && key.chapter_id == single {
+            Ok(work_dir)
+        } else {
+            Ok(work_dir.join(format!(
+                "episode_{:x}",
+                Sha256::digest(key.chapter_id.as_bytes())
+            )))
+        }
+    }
+
+    /// Batch-load stored work summaries in one query so library_list does not
+    /// issue one SQLite query per saved work (N+1).
+    pub fn stored_work_summaries(
+        &self,
+        ) -> Result<std::collections::HashMap<(String, String), String>, StorageError> {
+        let db = self.lock()?;
+        let mut query = db.prepare("SELECT source,id,json FROM works WHERE json IS NOT NULL")?;
+        let rows = query.query_map([], |row| {
+            let source: String = row.get(0)?;
+            let id: String = row.get(1)?;
+            let json: Option<String> = row.get(2)?;
+            Ok((source, id, json))
+        })?;
+        let mut summaries = std::collections::HashMap::new();
+        for row in rows {
+            let (source, id, json) = row?;
+            if let Some(json) = json {
+                summaries.insert((source, id), json);
+            }
+        }
+        Ok(summaries)
+    }
+
+    /// Lightweight poll for the background download scheduler: only scans
+    /// download_tasks instead of re-reading the whole library every tick.
+    pub fn pending_download_targets(&self) -> Result<Vec<(String, String)>, StorageError> {
+        let db = self.lock()?;
+        let mut query = db.prepare("SELECT uid,source,json FROM download_tasks")?;
+        let rows = query.query_map([], |row| {
+            let uid: String = row.get(0)?;
+            let source: String = row.get(1)?;
+            let raw: String = row.get(2)?;
+            Ok((uid, source, raw))
+        })?;
+        let mut targets = Vec::new();
+        for row in rows {
+            let (uid, source, raw) = row?;
+            let Ok(task) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            let Some(status) = task["status"].as_i64() else {
+                continue;
+            };
+            if !matches!(status, 0 | 1) || !task["deletingChapters"].is_null() {
+                continue;
+            }
+            if !matches!(
+                task["media"].as_str(),
+                Some("comic" | "video" | "novel" | "bundle")
+            ) {
+                continue;
+            }
+            let prefix = format!("{source}:");
+            let Some(work) = uid.strip_prefix(&prefix) else {
+                continue;
+            };
+            if task["item"]["source"].as_str() != Some(source.as_str())
+                || task["item"]["id"].as_str() != Some(work)
+                || !(0..=4).contains(&status)
+            {
+                continue;
+            }
+            targets.push((source, work.to_owned()));
+        }
+        Ok(targets)
+    }
+
+    pub fn favorite_keys(&self) -> Result<Vec<(String, String)>, StorageError> {
+        let db = self.lock()?;
+        let mut query = db.prepare("SELECT source,id FROM works WHERE favorite=1")?;
+        let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Lightweight "continue watching/reading" query for the Discover page:
+    /// limit rows in SQL instead of loading and serializing the full library.
+    pub fn continue_works(&self, limit: u32) -> Result<Vec<ContinueWork>, StorageError> {
+        let limit = i64::from(limit.clamp(1, 50));
+        let db = self.lock()?;
+        let mut query = db.prepare(
+            "SELECT h.source,h.work_id,h.chapter_id,h.page,h.page_count,h.time,h.position,
+                    c.duration,COALESCE(w.title,''),w.json,
+                    CASE WHEN json_type(CASE WHEN json_valid(w.json) THEN w.json END,'$.mediaKind')='text'
+                         THEN json_extract(w.json,'$.mediaKind') END
+             FROM history h
+             LEFT JOIN chapters c ON c.source=h.source AND c.work_id=h.work_id AND c.chapter_id=h.chapter_id
+             LEFT JOIN works w ON w.source=h.source AND w.id=h.work_id
+             WHERE h.time IS NOT NULL
+             ORDER BY h.time DESC
+             LIMIT ?1",
+        )?;
+        let rows = query.query_map([limit], |row| {
+            let source: String = row.get(0)?;
+            let id: String = row.get(1)?;
+            let history_chapter: Option<String> = row.get(2)?;
+            let page: Option<i64> = row.get(3)?;
+            let page_count: i64 = row.get::<_, Option<i64>>(4)?.unwrap_or(0);
+            let history_ms: i64 = row.get(5)?;
+            let position: Option<i64> = row.get(6)?;
+            let duration: Option<i64> = row.get(7)?;
+            let mut title: String = row.get(8)?;
+            let summary: Option<String> = row
+                .get::<_, Option<String>>(9)?
+                .filter(|raw| !raw.is_empty() && raw != "{}");
+            let item_kind: Option<String> = row.get::<_, Option<String>>(10)?.filter(|kind| {
+                matches!(
+                    kind.as_str(),
+                    "comic"
+                        | "video"
+                        | "voice"
+                        | "novel"
+                        | "tavern"
+                        | "game"
+                        | "article"
+                        | "mixed"
+                        | "unknown"
+                )
+            });
+            if title.is_empty() {
+                if let Some(raw) = &summary {
+                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
+                        title = value["title"].as_str().unwrap_or("").to_owned();
+                    }
+                }
+            }
+            if title.is_empty() {
+                title = id.clone();
+            }
+            let fraction = match (page, position, duration) {
+                (Some(index), _, _) if page_count > 0 => {
+                    (index as f64 + 1.0) / page_count as f64
+                }
+                (_, Some(seconds), Some(length)) if page_count == 0 && length > 0 => {
+                    seconds as f64 / length as f64
+                }
+                _ => 0.0,
+            };
+            let media = item_kind.clone().unwrap_or_else(|| "unknown".to_owned());
+            Ok(ContinueWork {
+                source,
+                id,
+                title,
+                media,
+                item_kind,
+                history_ms,
+                history_chapter,
+                history_page: page.unwrap_or(0),
+                history_page_count: page_count,
+                fraction: fraction.clamp(0.0, 1.0) as f32,
+                summary,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     fn download_directory(&self, key: &ChapterKey, media: &str) -> Result<PathBuf, StorageError> {
         self.owned_download_directory(key, media, false)
     }
@@ -941,15 +1175,14 @@ impl ProgressStore {
         {
             return Err(StorageError::UnavailableDownload);
         }
+        // The work directory may already have been pruned after a standalone
+        // video was flattened into the download root.
         let root = park_storage::downloads::owned_directory(
             &tx,
             &key.source,
             &key.work_id,
             Path::new(&directory),
         )?;
-        if !root.is_dir() {
-            return Err(StorageError::UnavailableDownload);
-        }
         Ok(root)
     }
     pub(crate) fn chapter_directory(

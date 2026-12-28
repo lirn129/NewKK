@@ -189,6 +189,13 @@ impl ProgressStore {
         let _gate = park_storage::recovery::gate(&root, true)?;
         let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         park_storage::desktop::upgrade(&mut db).map_err(map_desktop_error)?;
+        // WAL + NORMAL synchronous keeps frequent progress/UI writes off the slow
+        // rollback-journal path; these are durable enough for local readable data.
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        db.pragma_update(None, "journal_mode", "wal")?;
+        db.pragma_update(None, "synchronous", "normal")?;
+        db.pragma_update(None, "temp_store", "memory")?;
+        db.pragma_update(None, "cache_size", -8000)?;
         Self::from_root(root, db, browser)
     }
     fn from_root(
@@ -201,6 +208,11 @@ impl ProgressStore {
         if schema != 10 {
             return Err(StorageError::UnsupportedSchema);
         }
+        db.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_works_favorite_time ON works (favorite, favorited_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_history_time ON history (time DESC);
+             CREATE INDEX IF NOT EXISTS idx_chapters_work_sort ON chapters (source, work_id, sort, chapter_id);",
+        )?;
         db.prepare(&format!("{CHAPTERS} LIMIT 0"))?;
         db.prepare("SELECT source,work_id,time,chapter_id,chapter_title,page,page_count,position FROM history LIMIT 0")?;
         crate::recovery::recover(&root, &db, browser)?;
